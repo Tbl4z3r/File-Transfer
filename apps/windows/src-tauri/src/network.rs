@@ -9,6 +9,7 @@ pub fn usable(ip: Ipv4Addr) -> bool {
 #[derive(Debug)]
 struct Candidate {
     ip: Ipv4Addr,
+    prefix: u8,
     hardware: bool,
     gateway: bool,
     metric: u32,
@@ -27,6 +28,26 @@ fn ranked(mut candidates: Vec<Candidate>) -> Vec<Ipv4Addr> {
 }
 
 pub fn candidates() -> Vec<Ipv4Addr> {
+    ranked(adapters())
+}
+
+pub fn on_link(local: Ipv4Addr, remote: Ipv4Addr) -> bool {
+    adapters()
+        .iter()
+        .any(|adapter| adapter.ip == local && shares_subnet(local, remote, adapter.prefix))
+}
+
+fn shares_subnet(local: Ipv4Addr, remote: Ipv4Addr, prefix: u8) -> bool {
+    if !(1..=31).contains(&prefix) || local == remote || !usable(remote) {
+        return false;
+    }
+    let mask = u32::MAX << (32 - prefix);
+    let remote = u32::from(remote);
+    let subnet = u32::from(local) & mask;
+    remote & mask == subnet && (prefix == 31 || (remote != subnet && remote != (subnet | !mask)))
+}
+
+fn adapters() -> Vec<Candidate> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::{
@@ -81,6 +102,7 @@ pub fn candidates() -> Vec<Ipv4Addr> {
                                         ip: Ipv4Addr::from(
                                             socket.sin_addr.S_un.S_addr.to_ne_bytes(),
                                         ),
+                                        prefix: unicast.OnLinkPrefixLength,
                                         hardware,
                                         gateway: !adapter.FirstGatewayAddress.is_null(),
                                         metric: adapter.Ipv4Metric,
@@ -93,7 +115,7 @@ pub fn candidates() -> Vec<Ipv4Addr> {
                     cursor = adapter.Next;
                 }
             }
-            return ranked(entries);
+            return entries;
         }
     }
     Vec::new()
@@ -106,6 +128,7 @@ mod tests {
     fn filters_unusable_and_prefers_physical_default_route_then_metric() {
         let c = |ip: &str, hardware, gateway, metric| Candidate {
             ip: ip.parse().unwrap(),
+            prefix: 24,
             hardware,
             gateway,
             metric,
@@ -124,6 +147,17 @@ mod tests {
             ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
             vec!["192.168.1.8", "192.168.1.9", "192.168.2.3", "10.9.0.1"]
         );
+    }
+    #[test]
+    fn pc_link_stays_on_the_selected_subnet() {
+        let local = Ipv4Addr::new(192, 168, 4, 20);
+        let remote = |last| Ipv4Addr::new(192, 168, 4, last);
+        assert!(shares_subnet(local, remote(30), 24));
+        assert!(!shares_subnet(local, remote(0), 24));
+        assert!(!shares_subnet(local, remote(255), 24));
+        assert!(!shares_subnet(local, local, 24));
+        assert!(!shares_subnet(local, Ipv4Addr::new(192, 168, 5, 30), 24));
+        assert!(!shares_subnet(local, remote(30), 0));
     }
     #[cfg(windows)]
     #[test]

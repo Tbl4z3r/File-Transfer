@@ -970,8 +970,9 @@ dependencies = [
 
 [[package]]
 name = "file-transfer-windows"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
+ "base64 0.22.1",
  "file-transfer-core",
  "mdns-sd",
  "serde",
@@ -979,6 +980,8 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tokio",
+ "tokio-util",
  "windows-sys 0.61.2",
 ]
 

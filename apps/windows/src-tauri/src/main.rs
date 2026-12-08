@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod network;
+mod pc_desktop;
+mod pc_discovery;
 mod taskbar;
 mod taskbar_progress;
 use file_transfer_core::{
@@ -11,9 +13,12 @@ use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 type Core<'a> = State<'a, Arc<Engine>>;
+type Pc<'a> = State<'a, pc_desktop::PcDesktop>;
+
 #[tauri::command]
 async fn start_session(
     core: Core<'_>,
+    pc: Pc<'_>,
     bind_ipv4: String,
 ) -> Result<file_transfer_core::SessionInfo, String> {
     let manual = bind_ipv4.trim();
@@ -36,7 +41,14 @@ async fn start_session(
     let mut last_error = "network_unavailable".to_owned();
     for bind in candidates {
         match core.inner().start_session_auto(bind).await {
-            Ok(info) => return Ok(info),
+            Ok(info) => {
+                pc.start(
+                    info.clone(),
+                    pc_desktop::machine_name(),
+                    tokio::runtime::Handle::current(),
+                );
+                return Ok(info);
+            }
             Err(error) => {
                 if error.code == "busy" {
                     return Err(error.code.to_owned());
@@ -48,8 +60,9 @@ async fn start_session(
     Err(last_error)
 }
 #[tauri::command]
-fn stop_session(core: Core<'_>, window: tauri::Window) {
+fn stop_session(core: Core<'_>, pc: Pc<'_>, window: tauri::Window) {
     core.stop_session();
+    pc.stop();
     taskbar::clear(&window);
 }
 #[tauri::command]
@@ -57,13 +70,53 @@ fn open_pairing_window(core: Core<'_>) -> Result<Descriptor, String> {
     core.open_pairing_window().map_err(|e| e.code.to_owned())
 }
 #[tauri::command]
-fn set_receive_enabled(core: Core<'_>, enabled: bool) -> Result<(), String> {
+fn set_receive_enabled(core: Core<'_>, pc: Pc<'_>, enabled: bool) -> Result<(), String> {
     core.set_receive_enabled(enabled)
-        .map_err(|e| e.code.to_owned())
+        .map_err(|e| e.code.to_owned())?;
+    pc.advertise(enabled);
+    Ok(())
+}
+#[derive(serde::Serialize)]
+struct DesktopSnapshot {
+    #[serde(flatten)]
+    core: Snapshot,
+    pc: pc_desktop::PcSnapshot,
 }
 #[tauri::command]
-fn snapshot(core: Core<'_>) -> Snapshot {
-    core.snapshot()
+fn snapshot(core: Core<'_>, pc: Pc<'_>) -> DesktopSnapshot {
+    let core = core.snapshot();
+    let pc = pc.snapshot(
+        core.session
+            .as_ref()
+            .map(|session| session.session_id.as_str()),
+    );
+    DesktopSnapshot { core, pc }
+}
+#[tauri::command]
+async fn pair_pc(
+    pc: Pc<'_>,
+    code: String,
+    session_id: String,
+    expected: Option<pc_desktop::ExpectedPc>,
+) -> Result<pc_discovery::DiscoveredPc, String> {
+    pc.pair(&session_id, &code, expected).await
+}
+#[tauri::command]
+fn disconnect_pc(pc: Pc<'_>, peer_id: String, session_id: String) -> Result<(), String> {
+    pc.disconnect(&session_id, &peer_id)
+}
+#[tauri::command]
+fn send_pc(
+    pc: Pc<'_>,
+    peer_id: String,
+    session_id: String,
+    selection: FolderSelection,
+) -> Result<String, String> {
+    pc.send(&session_id, &peer_id, selection)
+}
+#[tauri::command]
+fn cancel_pc_send(pc: Pc<'_>, operation_id: String, session_id: String) -> Result<(), String> {
+    pc.cancel(&session_id, &operation_id)
 }
 #[tauri::command]
 fn revoke_peer(core: Core<'_>, peer_id: String) -> Result<(), String> {
@@ -257,12 +310,18 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let directory = app.path().app_data_dir()?;
-            let core = Engine::open_ephemeral(directory, "PC personal")?;
+            let core = Engine::open_ephemeral(directory, &pc_desktop::machine_name())?;
             let window = app
                 .get_webview_window("main")
                 .ok_or("missing main window")?;
-            app.manage(taskbar::start(window.as_ref().window(), core.clone()));
+            let pc = pc_desktop::PcDesktop::default();
+            app.manage(taskbar::start(
+                window.as_ref().window(),
+                core.clone(),
+                pc.clone(),
+            ));
             app.manage(core);
+            app.manage(pc);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -271,6 +330,7 @@ fn main() {
                 tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
             ) {
                 window.state::<Arc<Engine>>().stop_session();
+                window.state::<pc_desktop::PcDesktop>().stop();
                 taskbar::clear(window);
                 if matches!(event, tauri::WindowEvent::Destroyed) {
                     window.state::<taskbar::TaskbarWorker>().stop();
@@ -283,6 +343,10 @@ fn main() {
             open_pairing_window,
             set_receive_enabled,
             snapshot,
+            pair_pc,
+            disconnect_pc,
+            send_pc,
+            cancel_pc_send,
             revoke_peer,
             accept_upload,
             accept_upload_batch,
