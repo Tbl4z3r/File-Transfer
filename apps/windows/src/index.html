@@ -117,10 +117,10 @@
           aria-labelledby="connection-title"
         >
           <h2 id="connection-title">Conexión del PC</h2>
-          <p>Conecta el PC y el móvil a la misma red. La conexión se prepara automáticamente.</p>
+          <p>Conecta los dispositivos a la misma red. No necesitas una cuenta.</p>
           <form id="session-form">
             <button id="start-session" class="primary" type="submit">
-              Iniciar sesión
+              Activar conexión local
             </button>
             <details id="manual-network">
               <summary>Elegir otra conexión</summary>
@@ -161,7 +161,7 @@
         </section>
         <div class="side-content">
           <section class="devices">
-            <h2>Móviles</h2>
+            <h2>Destino del envío</h2>
             <div id="device-choices" class="device-list">
               <p>Ningún dispositivo emparejado.</p>
             </div>
@@ -174,12 +174,13 @@
               <svg class="icon" aria-hidden="true"><use href="#icon-down" /></svg
               ><span id="receive-label">Recibir</span>
             </button>
+            <button id="copy-pc-code" type="button" disabled>Copiar código para otro PC</button>
             <button id="send-folder" type="button">Elegir carpeta</button>
             <button id="queue-files" type="button">Dejar en espera</button>
             <button id="open-pc" type="button" aria-haspopup="dialog" aria-controls="pc-panel">PC en la red</button>
             <p id="pc-home-status" class="hint" role="status" aria-live="polite"></p>
             <p id="action-hint" class="hint">
-              Inicia una sesión para conectar el móvil.
+              Activa la conexión local para conectar un móvil u otro PC.
             </p>
           </section>
           <section class="recent">
@@ -212,7 +213,7 @@
       <p id="pc-availability" class="hint"></p>
       <section class="pc-section" aria-labelledby="pc-detected-title">
         <h3 id="pc-detected-title">Detectados</h3>
-        <p class="hint">Los nombres detectados no prueban la identidad. En el receptor, activa Recibir y abre Mostrar QR para copiar su código. Obtén el código directamente de ese PC o por un canal de confianza.</p>
+        <p class="hint">Los nombres detectados no prueban la identidad. En el receptor, activa Recibir y pulsa Copiar código para otro PC. Obtén el código directamente de ese PC o por un canal de confianza.</p>
         <div id="pc-discovered" class="device-list"></div>
       </section>
       <form id="pc-pair-form" class="pc-section">
@@ -252,7 +253,7 @@
       <p id="retry-hint"></p>
       <div id="retry-devices" class="device-list"></div>
       <div id="retry-uncertain" class="hidden">
-        <p>Es posible que el móvil ya tenga estos archivos. Comprueba su carpeta de recepción.</p>
+        <p>Es posible que el destino ya tenga estos archivos. Comprueba su carpeta de recepción.</p>
         <p id="retry-uncertain-files"></p>
         <label><input id="retry-include" type="checkbox" /> He comprobado el destino y quiero volver a ofrecer estos archivos</label>
       </div>
