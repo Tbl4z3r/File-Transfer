@@ -338,6 +338,7 @@ impl PcDesktop {
                     size_bytes: "0".into(),
                     index: 0,
                     total: selection.sources.len(),
+                    verified_files: 0,
                 },
             },
             cancellation: cancellation.clone(),
