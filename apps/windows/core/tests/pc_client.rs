@@ -131,6 +131,17 @@ async fn desktop_single_upload_consent_integrity_progress_and_disconnect() {
                 .any(|p| p.state == "streaming" && p.index == 1 && p.total == 1)
         );
         assert_eq!(events.last().unwrap().state, "completed");
+        assert_eq!(events.last().unwrap().verified_files, 1);
+        assert!(
+            events
+                .windows(2)
+                .all(|pair| pair[0].verified_files <= pair[1].verified_files)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|p| p.state == "awaiting_verification" && p.verified_files == 1)
+        );
         assert_eq!(
             events.last().unwrap().bytes_transferred,
             bytes.len().to_string()
@@ -159,13 +170,15 @@ async fn desktop_batch_zero_byte_file_and_empty_folder() {
             .code,
         "invalid_state"
     );
+    let events = Arc::new(Mutex::new(Vec::<PcProgress>::new()));
+    let reported = events.clone();
     let sending = client.clone();
     let task = tokio::spawn(async move {
         sending
             .send(
                 inspect_selection(vec![a, b]).unwrap(),
                 CancellationToken::new(),
-                |_| {},
+                move |event| reported.lock().unwrap().push(event),
             )
             .await
     });
@@ -188,6 +201,31 @@ async fn desktop_batch_zero_byte_file_and_empty_folder() {
         receiver.core.snapshot().upload_batch.unwrap().state,
         file_transfer_core::BatchState::Completed
     );
+    {
+        let events = events.lock().unwrap();
+        assert_eq!(events.first().unwrap().verified_files, 0);
+        assert_eq!(events.last().unwrap().verified_files, 2);
+        assert!(
+            events
+                .windows(2)
+                .all(|pair| pair[0].verified_files <= pair[1].verified_files)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.file_name.as_deref() == Some("b.txt")
+                    && event.state == "awaiting_verification"
+                    && event.verified_files == 1)
+        );
+        for verified in [1, 2] {
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.state == "awaiting_verification"
+                        && event.verified_files == verified)
+            );
+        }
+    }
     let empty = source.path().join("Carpeta vacía");
     fs::create_dir(&empty).unwrap();
     let sending = client.clone();
