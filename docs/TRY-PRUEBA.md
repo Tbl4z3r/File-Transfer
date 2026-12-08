@@ -1,6 +1,6 @@
 # Probar la rama prueba en Windows y Android
 
-Esta entrega añade colas de envío, Compartir desde Android, arrastrar desde el Explorador de Windows, envío de carpetas y progreso fuera de la ventana. Actualiza ambos clientes. El APK usa firma de desarrollo.
+El candidato de revisión ajusta los plazos y reintentos PC a PC y reúne los destinos PC y Android en el mismo selector. El APK de CI usa firma de desarrollo. La rama `prueba` conserva la versión de portables anterior a esta revisión y su botón **Iniciar sesión**.
 
 ## Obtener aplicaciones
 
@@ -12,8 +12,8 @@ Esta entrega añade colas de envío, Compartir desde Android, arrastrar desde el
 ## Conectar y transferir
 
 1. Conecta PC y móvil a la misma red local.
-2. En File Transfer para Windows pulsa **Iniciar sesión**. La aplicación selecciona una dirección IPv4 local. Windows usa el puerto 51337 si está libre y pide uno disponible al sistema si está ocupado o reservado. Consulta la dirección y el puerto en **Ajustes → Conexión del PC**. Si el firewall pregunta, autoriza la aplicación para esa red privada.
-3. Al iniciar la sesión se abre el QR. Puedes volver a abrirlo con **Mostrar QR**. En Android pulsa **Escanear QR del PC** debajo de **Conecta tu PC**, concede el permiso de cámara y apunta al código. El QR dura 120 segundos y solo puede usarse una vez. Si caduca o quieres conectar otro móvil, genera uno nuevo. Para vincular manualmente, usa **Copiar código** en la ventana del QR de Windows y pégalo en **Ajustes → Conexión manual** de Android. Esa pantalla también acepta el JSON de las versiones anteriores.
+2. En el candidato Windows pulsa **Activar conexión local**. La aplicación selecciona una dirección IPv4 local. Windows usa el puerto 51337 si está libre y pide uno disponible al sistema si está ocupado o reservado. Consulta la dirección y el puerto en **Ajustes → Conexión del PC**. Si el firewall pregunta, autoriza la aplicación para esa red privada.
+3. Para vincular Android, pulsa **Mostrar QR** en Windows. En Android pulsa **Escanear QR del PC** debajo de **Conecta tu PC**, concede el permiso de cámara y apunta al código. El QR dura 120 segundos y solo puede usarse una vez. Si caduca o quieres conectar otro móvil, genera uno nuevo. Para vincular manualmente, usa **Copiar código** en la ventana del QR de Windows y pégalo en **Ajustes → Conexión manual** de Android. Esa pantalla también acepta el JSON de las versiones anteriores.
 4. **Android → Windows.** Activa **Recibir** en Windows y elige varios elementos desde **Enviar archivos** en Android. En el PC puedes revisar el nombre y tamaño de cada uno antes de pulsar **Aceptar lote**. Usa el control de carpeta en la esquina inferior izquierda para fijar el destino. Si aún no hay carpeta, Windows la pide una vez al aceptar. El lote admite hasta 64 elementos con un manifiesto de hasta 16 KiB.
 5. **Windows → Android.** Selecciona el dispositivo y pulsa **Enviar archivos** en Windows. Elige uno o varios archivos. Con Android abierto aparece la oferta en la sección de recepción. Si es un lote, abre **Detalle** para ver los nombres y tamaños y aceptarlo de una vez. Puedes cambiar el destino desde **Carpeta de recepción**, al pie de la pantalla, antes de aceptar. Android recuerda esa carpeta y su permiso. Si no eliges una, usa la bandeja privada. En Android 11+ puede ser necesario crear una subcarpeta dentro de Descargas.
 6. Después de iniciar el envío o aceptar la recepción, puedes cambiar de aplicación o apagar la pantalla. La notificación permite volver a File Transfer o cancelar el trabajo. La cola avanza después de cada archivo verificado y se detiene si cancelas, rechazas una oferta o falla un archivo. Los ya verificados se conservan. Si una confirmación queda pendiente, reinténtala antes de volver a elegir los archivos que faltan.
@@ -36,9 +36,11 @@ Comprueba el segundo plano con dos archivos grandes, en ambos sentidos. Inicia e
 
 ## Resultado que falta registrar
 
-Para probar **PC a PC**, usa la versión nueva de File Transfer en ambos equipos Windows y conéctalos a la misma red. Pulsa **Iniciar sesión** en cada equipo. En el receptor, activa **Recibir**, abre **Mostrar QR** y copia el código. En el emisor, abre **PC en la red**, elige el receptor y pega el código. Si multicast no está disponible, usa el código en la conexión manual del mismo panel.
+Para probar **PC a PC** con el candidato, usa el mismo ZIP en ambos equipos Windows y conéctalos a la misma red. Pulsa **Activar conexión local** en cada equipo. En el receptor, activa **Recibir** y pulsa **Copiar código para otro PC**. En el emisor, abre **PC en la red**, elige el receptor y pega el código. Si multicast no está disponible, usa el código en la conexión manual del mismo panel. Selecciona el PC vinculado en **Dispositivos** para enviar archivos.
 
 Envía un archivo y verifica que el receptor te pida aceptarlo antes de recibir datos. Repite con varios archivos y una carpeta vacía. Desactiva **Recibir** y comprueba que el receptor desaparezca de los resultados de búsqueda. Para invertir la dirección, activa **Recibir** en el otro PC y vincúlalo con su código. El vínculo permite más envíos durante la sesión.
+
+Para comprobar la recuperación, envía tres archivos y cancela durante el segundo. Reintenta desde el emisor y comprueba que la nueva oferta excluya el primer archivo verificado. Si el resultado de un archivo es incierto, verifica primero qué quedó en la carpeta del receptor. Repite con una carpeta anidada y comprueba que los pendientes mantengan sus rutas relativas en una nueva raíz.
 
 Sigue `TESTING.md` para comprobar los hashes en ambos sentidos, la ABI real del J4+, bloqueo de pantalla, colisiones, cancelación y revocación. Registra el commit, sistemas, tamaño del archivo y tiempo. Estos resultados son necesarios antes de declarar H1 completo.
 
