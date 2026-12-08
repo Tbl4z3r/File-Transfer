@@ -2,6 +2,7 @@
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { randomUUID } from "node:crypto";
+import { sourceStamp, retrySources, pcResults, storedSelection } from "../dist/transfer-recovery.js";
 import { encodeConnectionCode } from "../dist/pairing-code.js";
 import { encodePairingQr } from "../dist/pairing-qr.js";
 export const fixture = JSON.parse(
@@ -259,7 +260,7 @@ export async function ui(encoder = encodePairingQr, initial = {}, options = {}) 
       },
     },
     encodePairingQr: encoder,
-    encodeConnectionCode,
+    encodeConnectionCode, sourceStamp, retrySources, pcResults, storedSelection,
     performance: { now: () => now },
     setInterval: (callback) => {
       interval = callback;
