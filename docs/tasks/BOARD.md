@@ -22,6 +22,10 @@ Estados: pendiente → lista → en curso → en revisión → cambios solicitad
 | COLA-WINDOWS | Arrastrar desde el Explorador, conservar selecciones y mostrar avance en la barra de tareas | GPT-6.1 Sol | en prueba | Vínculo por sesión y lotes |
 | CARPETAS-V1 | Detallar, autorizar y conservar la estructura de las carpetas en ambos sentidos | GPT-6.2 y dos implementadores Sol | en prueba | Colas y manifiestos de lote |
 | COLAS-CARPETAS-REVISIÓN | Verificar destinatario, consentimiento, compatibilidad, rutas y progreso | GPT-6.1 Terra y GPT-6.2 | integrada; hardware pendiente | Implementación de ambas aplicaciones |
+| PC-DESCUBRIMIENTO | Buscar y anunciar receptores Windows por mDNS/DNS-SD | GPT-6.1 Sol | en curso | Sesión local y contrato PC a PC |
+| PC-TRANSPORTE | Vincular por código verificado y enviar archivos, lotes y carpetas por HTTPS | GPT-6.1 Sol | en curso | Contrato PC a PC y subida v1 |
+| PC-INTERFAZ | Listar PC de la red, vincular, enviar, cancelar y mostrar avance | GPT-6.1 Sol y GPT-6.2 | lista | Descubrimiento y contrato de IPC |
+| PC-INTEGRACIÓN | Revisar seguridad, ciclo de sesión y compatibilidad y compilar Windows | GPT-6.2 y GPT-5.6 Luna | en curso | Descubrimiento, transporte e interfaz |
 | H2–H5 | Descubrimiento, uso cotidiano, recuperación y distribución | por asignar | pendiente | H1 validado |
 
 La revisión del autor no equivale a aprobación. Las verificaciones en dispositivos físicos y mediciones de la LAN requieren acceso real al Windows y al J4+.
