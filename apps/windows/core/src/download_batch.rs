@@ -224,6 +224,9 @@ impl Engine {
             return Err(Fault::new(409, "session_closed"));
         }
         Self::ensure_peer(&inner, peer)?;
+        if inner.desktop_peers.contains(peer) {
+            return Err(Fault::new(409, "invalid_state"));
+        }
         if !batch.local.directories.is_empty() && !inner.folder_peers.contains(peer) {
             return Err(Fault::new(409, "folders_unsupported"));
         }

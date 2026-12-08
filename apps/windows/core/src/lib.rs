@@ -2,6 +2,7 @@ mod download_batch;
 mod folders;
 pub use folders::{FolderSelection, SelectedDirectory, SelectedSource, inspect_selection};
 pub mod model;
+pub mod pc_client;
 mod server;
 mod store;
 mod upload_batch;
@@ -31,6 +32,7 @@ pub use server::SessionInfo;
 
 #[derive(Clone, Serialize)]
 pub struct Peer {
+    pub is_desktop: bool,
     pub supports_inbox: bool,
     pub supports_folders: bool,
     pub id: String,
@@ -138,6 +140,7 @@ struct Inner {
     peer_activity: HashMap<String, Instant>,
     inbox_peers: HashSet<String>,
     folder_peers: HashSet<String>,
+    desktop_peers: HashSet<String>,
 }
 pub struct Engine {
     directory: PathBuf,
@@ -233,6 +236,7 @@ impl Engine {
                 peer_activity: HashMap::new(),
                 inbox_peers: HashSet::new(),
                 folder_peers: HashSet::new(),
+                desktop_peers: HashSet::new(),
             }),
             timeouts,
             ephemeral_peers,
@@ -293,6 +297,7 @@ impl Engine {
         inner.peer_activity.clear();
         inner.inbox_peers.clear();
         inner.folder_peers.clear();
+        inner.desktop_peers.clear();
     }
     pub fn open_pairing_window(&self) -> Result<Descriptor> {
         let mut inner = self.lock();
@@ -344,6 +349,7 @@ impl Engine {
         inner.peer_activity.remove(id);
         inner.inbox_peers.remove(id);
         inner.folder_peers.remove(id);
+        inner.desktop_peers.remove(id);
         let ids: Vec<_> = inner
             .records
             .iter()
@@ -374,11 +380,24 @@ impl Engine {
         Self::ensure_authenticated(&inner, peer)?;
         self.revoke_peer_locked(&mut inner, &peer.id, "revoked")
     }
+    #[cfg(test)]
     fn pair(
         &self,
         request: PairRequest,
         supports_inbox: bool,
         supports_folders: bool,
+    ) -> Result<PairResponse> {
+        if !valid_id(&request.device_id) || !valid_device_name(&request.device_name) {
+            return Err(Fault::new(400, "invalid_request"));
+        }
+        self.pair_with_kind(request, supports_inbox, supports_folders, false)
+    }
+    fn pair_with_kind(
+        &self,
+        request: PairRequest,
+        supports_inbox: bool,
+        supports_folders: bool,
+        is_desktop: bool,
     ) -> Result<PairResponse> {
         if !valid_id(&request.device_id) || !valid_device_name(&request.device_name) {
             return Err(Fault::new(400, "invalid_request"));
@@ -422,6 +441,9 @@ impl Engine {
         {
             inner.registry.peers.pop();
             return Err(error);
+        }
+        if is_desktop {
+            inner.desktop_peers.insert(request.device_id.clone());
         }
         if supports_inbox {
             inner.inbox_peers.insert(request.device_id.clone());
@@ -494,7 +516,8 @@ impl Engine {
                 .peer_activity
                 .iter()
                 .filter(|(id, at)| {
-                    inner.inbox_peers.contains(*id) && at.elapsed() >= Duration::from_secs(45)
+                    (inner.inbox_peers.contains(*id) || inner.desktop_peers.contains(*id))
+                        && at.elapsed() >= Duration::from_secs(45)
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
@@ -683,6 +706,9 @@ impl Engine {
             return Err(Fault::new(409, "session_closed"));
         }
         self.expire_locked(&mut inner);
+        if inner.desktop_peers.contains(peer) {
+            return Err(Fault::new(409, "invalid_state"));
+        }
         Self::new_record(
             &mut inner,
             peer,
@@ -1027,6 +1053,7 @@ impl Engine {
                 .peers
                 .iter()
                 .map(|p| Peer {
+                    is_desktop: inner.desktop_peers.contains(&p.id),
                     supports_inbox: inner.inbox_peers.contains(&p.id),
                     supports_folders: inner.folder_peers.contains(&p.id),
                     id: p.id.clone(),
@@ -1161,5 +1188,26 @@ mod session_tests {
             .insert(id, Instant::now() - Duration::from_secs(46));
         assert!(core.snapshot().peers.is_empty());
         assert!(core.authenticate(&request.id, &credential).is_err());
+    }
+    #[test]
+    fn desktop_activity_has_lease_without_android_inbox() {
+        let data = tempfile::tempdir().unwrap();
+        let core = Engine::open_ephemeral(data.path(), "Prueba").unwrap();
+        let id = new_id();
+        let credential = random_secret().unwrap();
+        registered(&core, &id, &credential);
+        core.lock().desktop_peers.insert(id.clone());
+        core.lock()
+            .peer_activity
+            .insert(id.clone(), Instant::now() - Duration::from_secs(44));
+        assert!(core.authenticate(&id, &random_secret().unwrap()).is_err());
+        assert!(core.lock().peer_activity[&id].elapsed() >= Duration::from_secs(44));
+        core.authenticate(&id, &credential).unwrap();
+        assert!(core.lock().peer_activity[&id].elapsed() < Duration::from_secs(1));
+        core.lock()
+            .peer_activity
+            .insert(id.clone(), Instant::now() - Duration::from_secs(46));
+        assert!(core.snapshot().peers.is_empty());
+        assert!(core.lock().desktop_peers.is_empty());
     }
 }
