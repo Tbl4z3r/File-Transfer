@@ -10,9 +10,9 @@ El anuncio sirve para elegir un PC y se trata como dato no autenticado. No inclu
 
 ## Vínculo
 
-En el receptor, el usuario activa **Recibir**, abre **Mostrar QR** y usa **Copiar código**. En el emisor, pega ese código FT1 en **PC en la red**. Si eligió un anuncio primero, se comprueban identificador, IPv4 y puerto contra el código. El código debe obtenerse directamente del receptor o por un canal de confianza. El nombre del receptor autenticado se toma de la respuesta HTTPS.
+En el receptor, el usuario activa **Recibir**, abre **Mostrar QR** y usa **Copiar código**. En el emisor, pega ese código FT1 en **PC en la red**. Si eligió un anuncio primero, se comprueban identificador, IPv4 y puerto contra el código. Ambos modos comprueban que el destino esté en la subred del adaptador con el que se inició la sesión. El código debe obtenerse directamente del receptor o por un canal de confianza. El nombre del receptor autenticado se toma de la respuesta HTTPS.
 
-Antes de enviar el token, el cliente verifica el SHA-256 del certificado DER exacto, el hostname, las firmas TLS y la vigencia según v1. La solicitud `POST /v1/pair` incluye `X-FT-Desktop: v1`. El servidor marca ese vínculo como `is_desktop` en su instantánea local para mostrar el remitente y evitar ofrecerle descargas del flujo Android. La cabecera no concede privilegios y las credenciales quedan en memoria. La aplicación renueva la actividad con consultas autenticadas mientras el vínculo esté en uso y solicita la desconexión al cerrar u olvidar.
+Antes de enviar el token, el cliente verifica el SHA-256 del certificado DER exacto, el hostname, las firmas TLS y la vigencia según v1. La solicitud `POST /v1/pair` incluye `X-FT-Desktop: v1`. El servidor marca ese vínculo como `is_desktop` en su instantánea local para mostrar el remitente y evitar ofrecerle descargas del flujo Android. La cabecera no concede privilegios y las credenciales quedan en memoria. La aplicación renueva la actividad con consultas autenticadas a `/v1/folder-support` mientras el vínculo exista y solicita la desconexión al cerrar u olvidar.
 
 ## Envío
 
