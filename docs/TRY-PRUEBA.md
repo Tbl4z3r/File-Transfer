@@ -36,6 +36,10 @@ Comprueba el segundo plano con dos archivos grandes, en ambos sentidos. Inicia e
 
 ## Resultado que falta registrar
 
+Para probar **PC a PC**, usa la versión nueva de File Transfer en ambos equipos Windows y conéctalos a la misma red. Pulsa **Iniciar sesión** en cada equipo. En el receptor, activa **Recibir**, abre **Mostrar QR** y copia el código. En el emisor, abre **PC en la red**, elige el receptor y pega el código. Si multicast no está disponible, usa el código en la conexión manual del mismo panel.
+
+Envía un archivo y verifica que el receptor te pida aceptarlo antes de recibir datos. Repite con varios archivos y una carpeta vacía. Desactiva **Recibir** y comprueba que el receptor desaparezca de los resultados de búsqueda. Para invertir la dirección, activa **Recibir** en el otro PC y vincúlalo con su código. El vínculo permite más envíos durante la sesión.
+
 Sigue `TESTING.md` para comprobar los hashes en ambos sentidos, la ABI real del J4+, bloqueo de pantalla, colisiones, cancelación y revocación. Registra el commit, sistemas, tamaño del archivo y tiempo. Estos resultados son necesarios antes de declarar H1 completo.
 
 Para traer el código a `C:\Users\aferi\Desktop\File-Transfer`, usa `GETTING-STARTED-WINDOWS.md`; el trabajo de esta sesión se realiza en Cloud y no escribe directamente en esa carpeta.
