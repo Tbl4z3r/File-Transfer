@@ -159,6 +159,7 @@ let shownSendBatch: SendBatch | null = null;
 let shownUploadBatch: TransferBatch | null = null;
 let shownDownloadBatch: TransferBatch | null = null;
 const peerNames = new Map<string, string>();
+const desktopPeerIds = new Set<string>();
 let listSessionId: string | null = null;
 let batchListKey = "";
 let batchRows: { row: HTMLElement; name: HTMLElement; detail: HTMLElement }[] =
@@ -486,7 +487,7 @@ function renderPc(): void {
   $("pc-transfer-progress").setAttribute("aria-valuenow", String(percent));
   $("pc-transfer-progress").setAttribute("aria-valuetext", `${formatBytes(done)} de ${formatBytes(size)}`);
   $("pc-transfer-bytes").textContent = `${formatBytes(done)} de ${formatBytes(size)}`;
-  $("pc-transfer-error").textContent = transfer?.error ? pcError(transfer.error) :
+  $("pc-transfer-error").textContent = transfer?.error ? `${pcError(transfer.error)}${transfer.error === "confirmation_uncertain" ? "" : " Comprueba la carpeta del receptor antes de volver a enviar."} No se repetirá automáticamente.` :
     transfer && ["failed", "cancelled"].includes(transfer.state)
       ? "Comprueba la carpeta del receptor antes de volver a enviar. No se repetirá el envío automáticamente." : "";
   const cancel = $<HTMLButtonElement>("pc-cancel");
@@ -557,7 +558,7 @@ function removeWaiting(selection: QueuedSelection): void {
 }
 function renderWaiting(): void {
   const sessionId = latest?.session?.session_id ?? "";
-  const signature = JSON.stringify([waiting, latest?.peers, latest?.pc, pcSending(), sessionId, busy, offering,
+  const signature = JSON.stringify([waiting, latest?.peers, latest?.pc?.linked, pcSending(), latest?.pc?.linking, sessionId, busy, offering,
     canOffer(sessionId, androidPeers()[0]?.id ?? "")]);
   if (signature === waitingSignature) return;
   waitingSignature = signature;
@@ -594,7 +595,7 @@ function renderWaiting(): void {
       ? latest?.pc?.linked.some((peer) => peer.server_device_id === entry.target?.peerId)
       : androidPeers().some((peer) => peer.id === entry.target?.peerId));
     card.append(node("p", "hint", targetValid
-      ? `Destino: ${entry.target!.peerName}${entry.autoOffer ? " · Se ofrecerá cuando termine la transferencia actual en esta sesión." : ""}`
+      ? `Destino: ${entry.target!.peerName}${targetIsPc ? " · PC" : ""}${entry.autoOffer ? " · Se ofrecerá cuando termine la transferencia actual en esta sesión." : ""}`
       : "Elige un dispositivo conectado para este envío."));
     const choices = node("div", "waiting-targets");
     for (const peer of latest?.session ? androidPeers() : []) {
@@ -861,8 +862,9 @@ function hideDescriptor(): void {
   if (panel.open) panel.close();
 }
 function peerName(id: string): string {
+  const peer = latest?.peers.find((peer) => peer.id === id);
   return (
-    latest?.peers.find((peer) => peer.id === id)?.name ??
+    (peer ? `${peer.name}${peer.is_desktop ? " · PC" : ""}` : undefined) ??
     latest?.pc?.linked.find((peer) => peer.server_device_id === id)?.name ??
     peerNames.get(id) ?? "Dispositivo"
   );
@@ -1068,7 +1070,7 @@ async function prepareReceive(peerId: string): Promise<void> {
   await action(async () => {
     if (!latest?.session) throw "session_closed";
     if (!latest.receive_enabled) await invoke("set_receive_enabled", { enabled: true });
-    const desktop = latest.peers.find((peer) => peer.id === peerId)?.is_desktop;
+    const desktop = latest.peers.find((peer) => peer.id === peerId)?.is_desktop || desktopPeerIds.has(peerId);
     if (!latest.peers.some((peer) => peer.id === peerId)) await showPairing();
     notice(`Pide al ${desktop ? "PC" : "móvil"} que vuelva a enviar los archivos pendientes. La nueva solicitud necesita tu autorización.`);
   });
@@ -1388,6 +1390,7 @@ async function refreshNow(): Promise<void> {
       : [];
   if (sessionId !== listSessionId) {
     resetPcSession();
+    desktopPeerIds.clear();
     retryTarget = "";
     if (batch && batch.sessionId !== sessionId) discardBatch();
     shownSendBatch = null;
@@ -1401,7 +1404,10 @@ async function refreshNow(): Promise<void> {
     listSessionId = sessionId;
   }
   latest = snapshot;
-  for (const peer of snapshot.peers) peerNames.set(peer.id, peer.name);
+  for (const peer of snapshot.peers) {
+    peerNames.set(peer.id, `${peer.name}${peer.is_desktop ? " · PC" : ""}`);
+    if (peer.is_desktop) desktopPeerIds.add(peer.id);
+  }
   if (sessionId && snapshot.upload_batch) {
     if (
       !terminal(snapshot.upload_batch.state) ||

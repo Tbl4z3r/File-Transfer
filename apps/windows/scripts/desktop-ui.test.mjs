@@ -1175,7 +1175,7 @@ test("a restart during an in-flight offer requires checking the remote folder be
   h.element("queue-files").click(); await h.settle();
   queueTargets(h)[0].click(); queueSend(h).click(); await h.settle();
   const restored = await ui(undefined, { peers }, { storage: new Map(h.storage) });
-  assert.match(restored.element("waiting-files").textContent, /Puede que el móvil ya la tenga/);
+  assert.match(restored.element("waiting-files").textContent, /Puede que el destino ya la tenga/);
   queueTargets(restored)[1].click();
   assert.equal(queueSend(restored).disabled, true);
   assert.equal(commands(restored, "offer_download").length, 0);
@@ -1210,7 +1210,7 @@ test("an ambiguous queued offer failure requires checking the destination and ne
   h.element("queue-files").click(); await h.settle();
   queueTargets(h)[0].click(); queueSend(h).click(); await h.settle();
   assert.equal(queueSend(h).disabled, true);
-  assert.match(h.element("waiting-files").textContent, /Puede que el móvil ya la tenga/);
+  assert.match(h.element("waiting-files").textContent, /Puede que el destino ya la tenga/);
   await h.tick();
   assert.equal(commands(h, "offer_download_batch").length, 1);
 });
@@ -1350,4 +1350,284 @@ test("folder-only retry after a lost session requires checking the remote folder
   h.element("retry-confirm").click(); await h.settle();
   assert.equal(commands(h, "offer_folder_selection").length, 2);
   assert.equal(commands(h, "offer_download").length, 0);
+});
+
+const pcCommands = (h, command) => structuredClone(commands(h, command));
+const pcEndpoint = (extra = {}) => ({ server_device_id: "pc-a", name: "PC salón", host: "192.168.1.30", port: 53124, ...extra });
+const pcState = (extra = {}) => ({ discovery_available: true, discovered: [], linked: [], linking: false, transfer: null, ...extra });
+const pcTransfer = (extra = {}) => ({ id: "pc-operation-a", peer_id: "pc-a", peer_name: "PC salón", active: true, error: null, state: "streaming", file_name: "uno.txt", bytes_transferred: "500", size_bytes: "1000", index: 1, total: 2, ...extra });
+const pcSources = ["uno.txt", "dos.txt"].map((file_name) => ({ source: `C:\\Prueba\\${file_name}`, file_name, size_bytes: "1000", modified: "42" }));
+const submitPcCode = (h, code = "FT1.fake-code-for-ui-test") => {
+  h.element("pc-code").value = code;
+  h.element("pc-pair-form").onsubmit({ preventDefault() {} });
+};
+const pcChoice = (h, id = "pc-a") => h.element("pc-linked").querySelectorAll("[data-pc-linked]").find((button) => button.dataset.pcLinked === id);
+
+test("PC panel offers manual FT1 when discovery is unavailable and never persists codes", async () => {
+  const h = await ui(undefined, { pc: pcState({ discovery_available: false }) });
+  h.element("open-pc").click();
+  assert.equal(h.element("pc-panel").open, true);
+  assert.match(h.element("pc-availability").textContent, /pegando su código/);
+  h.onInvoke(async (command) => {
+    if (command === "pair_pc") {
+      const linked = pcEndpoint({ name: "Nombre HTTPS" });
+      h.snapshot.pc.linked = [linked];
+      return linked;
+    }
+  });
+  submitPcCode(h, "  FT1.trusted-code  ");
+  await h.settle();
+  assert.deepEqual(pcCommands(h, "pair_pc")[0].args, { code: "FT1.trusted-code", sessionId: "session-a" });
+  assert.equal(h.element("pc-code").value, "");
+  assert.match(h.element("pc-linked").textContent, /Nombre HTTPS/);
+  assert.equal(h.element("pc-send-files").disabled, false);
+  assert.equal([...h.storage.values()].some((value) => value.includes("trusted-code")), false);
+  h.element("pc-code").value = "FT1.secret";
+  h.element("pc-panel").close();
+  assert.equal(h.element("pc-code").value, "");
+  h.element("pc-code").value = "FT1.secret-again";
+  h.pagehide();
+  assert.equal(h.element("pc-code").value, "");
+});
+
+test("detected PC pins the expected endpoint to the FT1 command and manual mode clears it", async () => {
+  const detected = pcEndpoint({ name: "<img onerror=bad>" });
+  const h = await ui(undefined, { pc: pcState({ discovered: [detected] }) });
+  h.element("open-pc").click();
+  h.element("pc-discovered").querySelector("[data-pc-discovered]").click();
+  assert.match(h.element("pc-pair-target").textContent, /<img onerror=bad>/);
+  h.onInvoke(async (command) => { if (command === "pair_pc") throw "pc_mismatch"; });
+  submitPcCode(h);
+  await h.settle();
+  assert.deepEqual(pcCommands(h, "pair_pc")[0].args.expected, { server_device_id: "pc-a", host: "192.168.1.30", port: 53124 });
+  assert.match(h.element("notice").textContent, /no coincide/);
+  assert.equal(h.element("pc-code").value, "");
+  assert.equal(h.element("pc-send-files").disabled, true);
+  h.element("pc-manual").click();
+  submitPcCode(h);
+  await h.settle();
+  assert.equal("expected" in pcCommands(h, "pair_pc")[1].args, false);
+});
+
+test("PC destinations require explicit choice and send multiple selected files through send_pc", async () => {
+  const h = await ui(undefined, { peers, pc: pcState({ linked: [pcEndpoint(), pcEndpoint({ server_device_id: "pc-b", name: "PC estudio" })] }) });
+  assert.equal(h.element("pc-send-files").disabled, true);
+  pcChoice(h, "pc-b").click();
+  h.onInvoke(async (command, args) => {
+    if (command === "choose_sources") return pcSources;
+    if (command === "send_pc") {
+      h.snapshot.pc.transfer = pcTransfer({ peer_id: args.peerId, peer_name: "PC estudio" });
+      return "pc-operation-a";
+    }
+  });
+  h.element("pc-send-files").click();
+  await h.settle();
+  assert.deepEqual(pcCommands(h, "send_pc")[0].args, { peerId: "pc-b", sessionId: "session-a", selection: { sources: pcSources, directories: [] } });
+  assert.equal(pcCommands(h, "offer_download").length, 0);
+  assert.equal(pcCommands(h, "offer_download_batch").length, 0);
+  assert.equal(h.element("pc-send-files").disabled, true);
+  assert.match(h.element("pc-transfer-status").textContent, /Archivo 1 de 2/);
+  assert.equal(h.element("pc-transfer-progress").getAttribute("aria-valuenow"), "50");
+  assert.match(h.element("pc-home-status").textContent, /PC estudio/);
+  h.snapshot.pc.transfer = pcTransfer({ active: false, state: "completed", index: 2, bytes_transferred: "1000" });
+  await h.tick();
+  assert.match(h.element("pc-transfer-status").textContent, /Enviado y verificado.*Archivo 2 de 2/);
+});
+
+test("PC folder picker preserves manifest including empty directories", async () => {
+  const h = await ui(undefined, { pc: pcState({ linked: [pcEndpoint()] }) });
+  pcChoice(h).click();
+  const selection = { sources: [], directories: [{ source: "C:\\Prueba\\Vacia", relative_path: "Vacia" }] };
+  h.onInvoke(async (command) => {
+    if (command === "choose_source_folder") return selection;
+    if (command === "send_pc") { h.snapshot.pc.transfer = pcTransfer({ state: "awaiting_acceptance", total: 0 }); return "pc-operation-a"; }
+  });
+  h.element("pc-send-folder").click();
+  await h.settle();
+  assert.deepEqual(pcCommands(h, "send_pc")[0].args.selection, selection);
+  assert.equal(pcCommands(h, "offer_folder_selection").length, 0);
+  assert.match(h.element("pc-transfer-status").textContent, /Esperando aceptación en el PC/);
+});
+
+test("waiting selections offer PC as an explicit destination and never auto-send", async () => {
+  const h = await ui(undefined, { peers, pc: pcState({ linked: [pcEndpoint()] }) });
+  h.onInvoke(async (command, args) => {
+    if (command === "choose_sources") return pcSources;
+    if (command === "available_retry_sources") return args.sources;
+    if (command === "send_pc") { h.snapshot.pc.transfer = pcTransfer(); return "pc-operation-a"; }
+  });
+  h.element("queue-files").click();
+  await h.settle();
+  h.element("waiting-files").querySelector("[data-queue-pc]").click();
+  await h.tick();
+  assert.equal(pcCommands(h, "send_pc").length, 0);
+  const send = h.element("waiting-files").querySelector('[data-queue-action="send"]');
+  assert.equal(send.disabled, false);
+  send.click();
+  await h.settle();
+  assert.equal(pcCommands(h, "send_pc").length, 1);
+  assert.equal(pcCommands(h, "send_pc")[0].args.peerId, "pc-a");
+  assert.match(h.element("waiting-count").textContent, /^0 archivos/);
+  assert.equal(pcCommands(h, "offer_download").length, 0);
+});
+
+test("desktop receiver peers retain names and revocation but are excluded from every Android destination", async () => {
+  const desktop = { id: "desktop-incoming", name: "PC emisor", is_desktop: true, supports_inbox: true, supports_folders: true };
+  const h = await ui(undefined, { peers: [desktop, peers[0]], transfers: [transfer({ peer_id: desktop.id })] });
+  assert.equal(h.element("device-choices").querySelectorAll("[data-drop-peer]").length, 1);
+  assert.equal(h.element("device-choices").querySelector("[data-drop-peer]").dataset.dropPeer, "phone-a");
+  assert.match(h.element("peers").textContent, /PC emisorPC · desktop-incoming/);
+  assert.match(h.element("current-transfer").textContent, /PC emisor · PC/);
+  assert.equal(h.element("peers").querySelectorAll("[data-revoke]").length, 2);
+  h.onInvoke(async (command) => { if (command === "choose_sources") return pcSources; });
+  h.element("queue-files").click();
+  await h.settle();
+  assert.equal(h.element("waiting-files").textContent.includes("PC emisor"), false);
+  const onlyDesktop = await ui(undefined, { peers: [desktop] });
+  onlyDesktop.onInvoke(async (command) => { if (command === "choose_sources") return pcSources; });
+  onlyDesktop.element("send-file").click();
+  await onlyDesktop.settle();
+  assert.equal(commands(onlyDesktop, "offer_download").length, 0);
+  assert.match(onlyDesktop.element("waiting-count").textContent, /^2 archivos/);
+});
+
+test("PC picker cannot send into a replacement session", async () => {
+  const h = await ui(undefined, { pc: pcState({ linked: [pcEndpoint()] }) });
+  pcChoice(h).click();
+  let release;
+  h.onInvoke(async (command) => { if (command === "choose_sources") return new Promise((resolve) => { release = resolve; }); });
+  h.element("pc-send-files").click();
+  await h.settle();
+  h.snapshot.session.session_id = "session-b";
+  await h.tick();
+  release(pcSources);
+  await h.settle();
+  assert.equal(pcCommands(h, "send_pc").length, 0);
+  assert.match(h.element("waiting-count").textContent, /^2 archivos/);
+  const stored = JSON.parse([...h.storage.values()][0]);
+  assert.equal(stored[0].target, null);
+  assert.equal(h.element("pc-send-files").disabled, true);
+});
+
+test("PC cancellation before reservation reply targets the returned operation exactly once", async () => {
+  const h = await ui(undefined, { pc: pcState({ linked: [pcEndpoint()] }) });
+  pcChoice(h).click();
+  let release;
+  h.onInvoke(async (command) => {
+    if (command === "choose_sources") return pcSources;
+    if (command === "send_pc") return new Promise((resolve) => { release = resolve; });
+  });
+  h.element("pc-send-files").click();
+  await h.settle();
+  assert.equal(h.element("pc-cancel").hidden, false);
+  h.element("pc-cancel").click();
+  h.element("pc-cancel").click();
+  assert.equal(pcCommands(h, "cancel_pc_send").length, 0);
+  release("operation-reserved-late");
+  await h.settle();
+  assert.deepEqual(pcCommands(h, "cancel_pc_send").map((call) => call.args), [{ sessionId: "session-a", operationId: "operation-reserved-late" }]);
+});
+
+test("late PC send reply is cancelled using its old session and cannot cancel a newer operation", async () => {
+  const h = await ui(undefined, { pc: pcState({ linked: [pcEndpoint()] }) });
+  pcChoice(h).click();
+  let release;
+  h.onInvoke(async (command) => {
+    if (command === "choose_sources") return pcSources;
+    if (command === "send_pc") return new Promise((resolve) => { release = resolve; });
+  });
+  h.element("pc-send-files").click();
+  await h.settle();
+  h.snapshot.session.session_id = "session-b";
+  h.snapshot.pc.transfer = pcTransfer({ id: "operation-new" });
+  await h.tick();
+  release("operation-old");
+  await h.settle();
+  assert.deepEqual(pcCommands(h, "cancel_pc_send").map((call) => call.args), [{ sessionId: "session-a", operationId: "operation-old" }]);
+});
+
+test("uncertain PC errors retain selection for review and never retry automatically", async () => {
+  const h = await ui(undefined, { pc: pcState({ linked: [pcEndpoint()] }) });
+  pcChoice(h).click();
+  h.element("open-pc").click();
+  h.onInvoke(async (command) => {
+    if (command === "choose_sources") return pcSources;
+    if (command === "send_pc") throw "confirmation_uncertain";
+  });
+  h.element("pc-send-files").click();
+  await h.settle();
+  assert.match(h.element("notice").textContent, /Comprueba la carpeta del receptor/);
+  assert.match(h.element("waiting-files").textContent, /No se pudo confirmar.*Comprueba su carpeta/);
+  assert.equal(h.element("waiting-files").querySelector('[data-queue-action="send"]').disabled, true);
+  for (let i = 0; i < 3; i++) await h.tick();
+  assert.equal(pcCommands(h, "send_pc").length, 1);
+  h.snapshot.pc.transfer = pcTransfer({ active: false, state: "failed", error: "confirmation_uncertain" });
+  await h.tick();
+  assert.match(h.element("pc-transfer-error").textContent, /Comprueba la carpeta del receptor.*No se repetirá automáticamente/);
+});
+
+test("forgetting a linked PC calls its session-scoped native disconnect", async () => {
+  const h = await ui(undefined, { pc: pcState({ linked: [pcEndpoint()], transfer: pcTransfer() }) });
+  h.onInvoke(async (command) => {
+    if (command === "disconnect_pc") { h.snapshot.pc.linked = []; h.snapshot.pc.transfer.active = false; }
+  });
+  h.element("pc-linked").querySelector("[data-pc-forget]").click();
+  await h.settle();
+  assert.deepEqual(pcCommands(h, "disconnect_pc")[0].args, { peerId: "pc-a", sessionId: "session-a" });
+  assert.equal(h.element("pc-send-files").disabled, true);
+  assert.match(h.element("notice").textContent, /Vínculo olvidado/);
+});
+
+test("a stale Android drop target that became a desktop client can only queue files without automatic offers", async () => {
+  const h = await ui(undefined, { peers: [{ ...peers[0] }] });
+  queueHandler(h);
+  const staleTarget = h.element("device-choices").querySelector("[data-drop-peer]");
+  h.snapshot.peers[0].is_desktop = true;
+  await h.tick();
+  await h.drop({ type: "drop", paths: [queueSources[0].source], position: { x: 10, y: 10 } }, staleTarget);
+  await h.tick();
+  assert.equal(commands(h, "offer_download").length, 0);
+  assert.equal(commands(h, "offer_download_batch").length, 0);
+  assert.equal(pcCommands(h, "send_pc").length, 0);
+  assert.equal(JSON.parse([...h.storage.values()][0])[0].target, null);
+});
+
+test("an automatic Android drop waiting for the slot is invalidated if the peer becomes desktop", async () => {
+  const h = await ui(undefined, { peers: [{ ...peers[0] }], transfers: [transfer({ state: "streaming" })] });
+  queueHandler(h);
+  const target = h.element("device-choices").querySelector("[data-drop-peer]");
+  await h.drop({ type: "drop", paths: [queueSources[0].source], position: { x: 10, y: 10 } }, target);
+  assert.equal(JSON.parse([...h.storage.values()][0])[0].autoOffer, true);
+  h.snapshot.peers[0].is_desktop = true;
+  h.snapshot.transfers = [];
+  await h.tick();
+  assert.equal(JSON.parse([...h.storage.values()][0])[0].autoOffer, false);
+  assert.equal(commands(h, "offer_download").length, 0);
+  assert.equal(h.element("waiting-files").querySelector('[data-queue-action="send"]').disabled, true);
+});
+
+test("Android retry choices exclude desktop peers after an interrupted outgoing batch", async () => {
+  const h = await sendingInboxBatch();
+  h.snapshot.download_batch.state = "failed";
+  h.snapshot.peers = [...h.snapshot.peers, { id: "desktop-incoming", name: "PC emisor", is_desktop: true, supports_inbox: true, supports_folders: true }];
+  await h.tick();
+  h.element("retry-send").click();
+  assert.equal(h.element("retry-devices").textContent.includes("PC emisor"), false);
+  assert.equal(h.element("retry-devices").querySelectorAll("button").length, inboxPeers.length);
+});
+
+test("a late pairing result cannot select a PC in a replacement session", async () => {
+  const h = await ui(undefined, { pc: pcState() });
+  let release;
+  h.onInvoke(async (command) => { if (command === "pair_pc") return new Promise((resolve) => { release = resolve; }); });
+  submitPcCode(h);
+  await h.settle();
+  h.snapshot.session.session_id = "session-b";
+  await h.tick();
+  h.snapshot.pc.linked = [pcEndpoint()];
+  release(pcEndpoint());
+  await h.settle();
+  assert.equal(h.element("pc-send-files").disabled, true);
+  assert.equal(h.element("pc-code").value, "");
+  assert.equal(pcCommands(h, "pair_pc")[0].args.sessionId, "session-a");
 });

@@ -328,7 +328,7 @@
     </dialog>
     <dialog id="pair-panel" aria-labelledby="pair-title">
       <div class="dialog-heading">
-        <h2 id="pair-title">Conectar Android</h2>
+        <h2 id="pair-title">Conectar un dispositivo</h2>
         <button
           id="hide-pair"
           class="icon-button"
@@ -341,7 +341,7 @@
       <p class="dialog-notice hidden" role="status" aria-live="polite"></p>
       <p>
         En Android pulsa «Escanear QR» y apunta a este código. Comparte
-        estos datos solo con tu móvil, mirando ambas pantallas. Válido durante
+        estos datos solo con tu dispositivo de confianza, mirando ambas pantallas. Válido durante
         <strong id="pair-seconds">120</strong> segundos.
       </p>
       <div class="qr-area">
@@ -358,7 +358,7 @@
       <button id="copy-code" type="button">Copiar código</button>
       <textarea id="connection-code" readonly hidden rows="2"
         aria-label="Código de conexión" spellcheck="false"></textarea>
-      <p class="manual-pair-hint">En Android, pégalo en Ajustes → Conexión manual.</p>
+      <p class="manual-pair-hint">En Android, pégalo en Ajustes → Conexión manual. Para otro PC, usa Copiar código y pégalo en PC en la red. Activa Recibir en este equipo si vas a recibir archivos.</p>
       <details id="manual-pair">
         <summary>JSON para versiones anteriores</summary>
         <code id="fingerprint"></code>
