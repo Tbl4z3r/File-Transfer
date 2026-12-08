@@ -15,6 +15,7 @@ type Counts = Arc<Mutex<HashMap<String, usize>>>;
 async fn mock(
     lost_complete_failed: bool,
     delayed_create: bool,
+    cancel_after_publication: Option<CancellationToken>,
 ) -> (
     Arc<PcClient>,
     Counts,
@@ -67,10 +68,12 @@ async fn mock(
             let transfer_id = transfer_id.clone();
             let server_id = server_id.clone();
             let created = creation.clone();
+            let cancel_after_publication = cancel_after_publication.clone();
             connections.spawn(async move {
                 let Ok(tls) = acceptor.accept(socket).await else { return; };
                 let service = hyper::service::service_fn(move |request: Request<Incoming>| {
                     let counts = counts.clone(); let state = state.clone(); let transfer_id = transfer_id.clone(); let server_id = server_id.clone(); let created = created.clone();
+                    let cancel_after_publication = cancel_after_publication.clone();
                     async move {
                         let path = request.uri().path().to_owned();
                         *counts.lock().unwrap().entry(format!("{} {path}", request.method())).or_default() += 1;
@@ -89,6 +92,7 @@ async fn mock(
                                 value["state"] = "awaiting_verification".into(); value["bytes_transferred"] = "4".into(); value["sha256"] = digest(b"dato").into(); 200
                             } else if path.ends_with("/complete") {
                                 state.store(2, Ordering::Release);
+                                if let Some(cancel) = cancel_after_publication { cancel.cancel(); }
                                 return Err(std::io::Error::other("response intentionally lost"));
                             } else if path.ends_with("/cancel") {
                                 value["state"] = "cancelled".into(); 200
@@ -123,7 +127,7 @@ async fn mock(
 #[tokio::test]
 async fn lost_complete_response_is_reconciled_without_replaying_any_effect() {
     for failed in [false, true] {
-        let (client, counts, stop, _) = mock(failed, false).await;
+        let (client, counts, stop, _) = mock(failed, false, None).await;
         let source = TempDir::new().unwrap();
         let file = source.path().join("dato.txt");
         fs::write(&file, b"dato").unwrap();
@@ -162,7 +166,7 @@ async fn lost_complete_response_is_reconciled_without_replaying_any_effect() {
 }
 #[tokio::test]
 async fn cancellation_observes_the_create_response_then_cancels_the_known_id() {
-    let (client, counts, stop, created) = mock(false, true).await;
+    let (client, counts, stop, created) = mock(false, true, None).await;
     let source = TempDir::new().unwrap();
     let file = source.path().join("dato.txt");
     fs::write(&file, b"dato").unwrap();
@@ -187,5 +191,44 @@ async fn cancellation_observes_the_create_response_then_cancels_the_known_id() {
         1
     );
     assert!(!counts.keys().any(|key| key.ends_with("/content")));
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn cancellation_after_the_receiver_publishes_preserves_uncertainty_without_replaying() {
+    let cancel = CancellationToken::new();
+    let (client, counts, stop, _) = mock(false, false, Some(cancel.clone())).await;
+    let source = TempDir::new().unwrap();
+    let file = source.path().join("dato.txt");
+    fs::write(&file, b"dato").unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observed = events.clone();
+    let error = client
+        .send(
+            inspect_selection(vec![file]).unwrap(),
+            cancel,
+            move |event| observed.lock().unwrap().push(event),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "confirmation_uncertain");
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| event.verified_files == 0)
+    );
+    let counts = counts.lock().unwrap();
+    assert_eq!(counts["POST /v1/transfers"], 1);
+    assert_eq!(
+        counts
+            .iter()
+            .filter(|(key, _)| key.ends_with("/complete"))
+            .map(|(_, count)| count)
+            .sum::<usize>(),
+        1
+    );
+    assert!(!counts.keys().any(|key| key.ends_with("/cancel")));
     stop.cancel();
 }

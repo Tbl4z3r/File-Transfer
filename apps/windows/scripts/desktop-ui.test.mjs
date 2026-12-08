@@ -1760,6 +1760,18 @@ test("a regressed PC uncertain response requires review of the first pending fil
   assert.deepEqual(pcCommands(h, "send_pc")[1].args.selection.sources, [pcSources[1]]);
 });
 
+test("PC retry maps repeated selections to the eligible original occurrence only", async () => {
+  const h = await sendingPcSelection({ sources: [pcSources[0], { ...pcSources[0] }], directories: [] });
+  Object.assign(h.snapshot.pc.transfer, { verified_files: 1, index: 2, active: false, state: "cancelled", error: "cancelled" });
+  await h.tick();
+  await choosePcRetry(h);
+  h.element("retry-confirm").click(); await h.settle();
+  assert.deepEqual(pcCommands(h, "send_pc")[1].args.selection.sources, [pcSources[0]]);
+  Object.assign(h.snapshot.pc.transfer, { active: false, state: "completed", verified_files: 1 });
+  await h.tick();
+  assert.equal(h.element("retry-summary").classList.contains("hidden"), true);
+});
+
 test("PC uncertain retry excludes an unreviewed file while allowing other unfinished files", async () => {
   const third = { ...pcSources[1], source: "C:\\Prueba\\tres.txt", file_name: "tres.txt" };
   const h = await sendingPcSelection({ sources: [...pcSources, third], directories: [] });

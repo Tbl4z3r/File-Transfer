@@ -22,6 +22,20 @@ export function pcResults(previous: DeliveryResult[], transfer: { active: boolea
   });
 }
 type QueueSource = { source: string; file_name: string; size_bytes: string; modified: string; relative_path?: string };
+export function retryOperationIndices(original: QueueSource[], requested: QueueSource[], available: QueueSource[]): number[] {
+  const remaining = requested.map((source) => original.indexOf(source));
+  return available.map((source) => {
+    // Resolve only requested occurrences, in order. Identical paths can occupy
+    // distinct positions in the approved selection and have different results.
+    const position = remaining.findIndex((index) => {
+      const expected = original[index];
+      return expected && expected.source === source.source && expected.relative_path === source.relative_path &&
+        expected.file_name === source.file_name && expected.size_bytes === source.size_bytes && expected.modified === source.modified;
+    });
+    if (position < 0) throw "source_changed";
+    return remaining.splice(position, 1)[0];
+  });
+}
 type QueueDirectory = { source: string; relative_path: string };
 type QueueTarget = { sessionId: string; peerId: string; peerName: string; kind?: "pc" };
 export function storedSelection(entry: { id: string; sources: QueueSource[]; directories?: QueueDirectory[]; status: string; target: QueueTarget | null; autoOffer?: boolean }): object {

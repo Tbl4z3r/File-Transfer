@@ -1,6 +1,6 @@
 import { encodeConnectionCode, type Descriptor } from "./pairing-code.js";
 import { encodePairingQr } from "./pairing-qr.js";
-import { sourceStamp, retrySources, pcResults, storedSelection } from "./transfer-recovery.js";
+import { sourceStamp, retrySources, retryOperationIndices, pcResults, storedSelection } from "./transfer-recovery.js";
 type Peer = { id: string; name: string; supports_inbox: boolean; supports_folders?: boolean; is_desktop?: boolean };
 type Transfer = {
   transfer_id: string;
@@ -359,19 +359,20 @@ async function cancelPcOperation(reservation: PcReservation): Promise<void> {
     void refresh().catch(() => {});
   }
 }
-async function sendPcSelection(selection: FolderSelection, peerId: string, sessionId: string, recovery?: OutgoingAttempt): Promise<void> {
+async function sendPcSelection(selection: FolderSelection, peerId: string, sessionId: string, recovery?: { attempt: OutgoingAttempt; requested: Source[] }): Promise<void> {
   if (!pcCanSend(sessionId, peerId)) throw "busy";
   const reservation: PcReservation = { sessionId, peerId, cancelRequested: false };
   const generation = pcGeneration;
   const previousAttempt = outgoingAttempt;
-  const originalSources = recovery?.sources ?? selection.sources;
+  const originalSources = recovery?.attempt.sources ?? selection.sources;
   const attempt: OutgoingAttempt = {
     kind: "pc", sessionId, peerId, peerName: peerName(peerId),
     sources: originalSources.map((source) => ({ ...source })),
     directories: selection.directories.map((directory) => ({ ...directory })),
-    results: recovery ? [...recovery.results] : selection.sources.map(() => "pending"),
-    operationIndices: selection.sources.map((source) => originalSources.findIndex((original) =>
-      original.source === source.source && original.relative_path === source.relative_path)),
+    results: recovery ? [...recovery.attempt.results] : selection.sources.map(() => "pending"),
+    operationIndices: recovery
+      ? retryOperationIndices(originalSources, recovery.requested, selection.sources)
+      : selection.sources.map((_, index) => index),
     operationResults: selection.sources.map(() => "pending"),
     finished: false,
     ...(!selection.sources.length && selection.directories.length ? { emptyFolderResult: "pending" as const } : {}),
@@ -1830,7 +1831,7 @@ $("retry-confirm").onclick = () => {
       return;
     }
     if (directories.length) await invoke("validate_folder_selection", { selection: { sources, directories } });
-    if (attempt.kind === "pc") await sendPcSelection({ sources, directories }, peerId, sessionId, attempt);
+    if (attempt.kind === "pc") await sendPcSelection({ sources, directories }, peerId, sessionId, { attempt, requested });
     else await offerSelection(sources, peerId, sessionId, true, skipped, directories);
     $<HTMLDialogElement>("retry-panel").close();
   });
