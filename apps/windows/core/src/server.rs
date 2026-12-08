@@ -300,12 +300,13 @@ async fn route(engine: Arc<Engine>, request: Request<Body>) -> Result<Response<B
         return Err(Fault::new(405, "method_not_allowed"));
     }
     if route == "pair" {
+        let is_desktop = unique_header(request.headers(), "x-ft-desktop") == Some("v1");
         let supports_inbox = unique_header(request.headers(), "x-ft-inbox") == Some("v1");
         let supports_folders = unique_header(request.headers(), "x-ft-folders") == Some("v1");
         let request = parse_json::<PairRequest>(request, engine.timeouts.headers).await?;
         return Ok(json_response(
             201,
-            &engine.pair(request, supports_inbox, supports_folders)?,
+            &engine.pair_with_kind(request, supports_inbox, supports_folders, is_desktop)?,
         ));
     }
     let peer = engine.authenticate(

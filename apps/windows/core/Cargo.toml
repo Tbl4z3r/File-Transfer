@@ -14,6 +14,7 @@ getrandom = "=0.4.3"
 hyper = { version = "=1.12.0", features = ["http1", "server"] }
 http-body-util = "=0.1.5"
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-no-provider", "json", "stream"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -28,8 +29,6 @@ tokio-stream = "=0.1.18"
 tokio-util = { version = "=0.7.18", features = ["rt"] }
 uuid = { version = "=1.29.3", features = ["v4"] }
 
-[dev-dependencies]
-reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-no-provider", "json", "stream"] }
 
 [profile.dev]
 debug = 0
