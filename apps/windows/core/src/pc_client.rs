@@ -32,6 +32,8 @@ pub struct PcProgress {
     pub size_bytes: String,
     pub index: usize,
     pub total: usize,
+    /// Files whose Completed state and SHA-256 have been confirmed.
+    pub verified_files: usize,
 }
 /// Credentials stay in memory. This type intentionally implements neither Debug nor Serialize.
 pub struct PcClient {
@@ -41,6 +43,58 @@ pub struct PcClient {
     credential: String,
     server_name: String,
     sending: tokio::sync::Mutex<()>,
+    deadlines: Deadlines,
+}
+/// Keep response waiting separate from upload activity: reqwest's read_timeout
+/// also runs while the request body is still being sent.
+#[derive(Clone, Copy)]
+struct Deadlines {
+    connect: Duration,
+    control: Duration,
+    emission_idle: Duration,
+    upload_response: Duration,
+}
+impl Default for Deadlines {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(15),
+            control: Duration::from_secs(15),
+            emission_idle: Duration::from_secs(60),
+            upload_response: Duration::from_secs(60),
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct UploadActivity {
+    touched: tokio::time::Instant,
+    body_finished: bool,
+}
+/// Hyper can stop polling at Content-Length without polling the stream's EOF.
+/// Mark the body finished when yielding its last bytes (or initially for zero).
+async fn upload_deadline(
+    mut activity: tokio::sync::watch::Receiver<UploadActivity>,
+    deadlines: Deadlines,
+) {
+    loop {
+        let current = *activity.borrow_and_update();
+        let limit = if current.body_finished {
+            deadlines.upload_response
+        } else {
+            deadlines.emission_idle
+        };
+        tokio::select! {
+            biased;
+            changed = activity.changed() => {
+                if changed.is_err() {
+                    // The body finished and its sender was dropped. Keep the
+                    // final deadline rather than spinning on a closed channel.
+                    tokio::time::sleep_until(current.touched + limit).await;
+                    return;
+                }
+            }
+            _ = tokio::time::sleep_until(current.touched + limit) => return,
+        }
+    }
 }
 #[derive(Debug)]
 struct PinnedVerifier {
@@ -193,6 +247,7 @@ async fn json<T: DeserializeOwned>(
     status: u16,
     cancel: &CancellationToken,
     effect: bool,
+    deadline: Duration,
 ) -> Result<T> {
     if cancel.is_cancelled() {
         return Err(cancelled());
@@ -200,7 +255,7 @@ async fn json<T: DeserializeOwned>(
     tokio::select! {
         biased;
         _ = cancel.cancelled(), if !effect => Err(cancelled()),
-        result = tokio::time::timeout(Duration::from_secs(15), async {
+        result = tokio::time::timeout(deadline, async {
             let response = request.send().await.map_err(network)?;
             response_json(response, status).await
         }) => match result {
@@ -216,6 +271,15 @@ impl PcClient {
         device_id: &str,
         name: &str,
         cancel: CancellationToken,
+    ) -> Result<Self> {
+        Self::pair_with_deadlines(descriptor, device_id, name, cancel, Deadlines::default()).await
+    }
+    async fn pair_with_deadlines(
+        descriptor: Descriptor,
+        device_id: &str,
+        name: &str,
+        cancel: CancellationToken,
+        deadlines: Deadlines,
     ) -> Result<Self> {
         let ip: Ipv4Addr = descriptor
             .host
@@ -254,8 +318,7 @@ impl PcClient {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .resolve(TLS_HOST, SocketAddr::from((ip, descriptor.port)))
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(60))
+            .connect_timeout(deadlines.connect)
             .build()
             .map_err(network)?;
         let base = format!("https://{TLS_HOST}:{}", descriptor.port);
@@ -272,6 +335,7 @@ impl PcClient {
             201,
             &cancel,
             true,
+            deadlines.control,
         )
         .await?;
         if response.protocol_version != 1
@@ -289,12 +353,22 @@ impl PcClient {
             credential: response.credential,
             server_name: response.server_name,
             sending: tokio::sync::Mutex::new(()),
+            deadlines,
         };
         if cancel.is_cancelled() {
             client.disconnect().await?;
             return Err(cancelled());
         }
         Ok(client)
+    }
+    async fn json<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        status: u16,
+        cancel: &CancellationToken,
+        effect: bool,
+    ) -> Result<T> {
+        json(request, status, cancel, effect, self.deadlines.control).await
     }
     pub fn server_name(&self) -> &str {
         &self.server_name
@@ -311,13 +385,14 @@ impl PcClient {
         struct Support {
             folders: bool,
         }
-        let value: Support = json(
-            self.request(Method::GET, "/v1/folder-support"),
-            200,
-            &CancellationToken::new(),
-            false,
-        )
-        .await?;
+        let value: Support = self
+            .json(
+                self.request(Method::GET, "/v1/folder-support"),
+                200,
+                &CancellationToken::new(),
+                false,
+            )
+            .await?;
         if value.folders {
             Ok(())
         } else {
@@ -330,14 +405,15 @@ impl PcClient {
         struct Disconnected {
             disconnected: bool,
         }
-        let value: Disconnected = json(
-            self.request(Method::POST, "/v1/disconnect")
-                .json(&serde_json::json!({})),
-            200,
-            &CancellationToken::new(),
-            true,
-        )
-        .await?;
+        let value: Disconnected = self
+            .json(
+                self.request(Method::POST, "/v1/disconnect")
+                    .json(&serde_json::json!({})),
+                200,
+                &CancellationToken::new(),
+                true,
+            )
+            .await?;
         if value.disconnected {
             Ok(())
         } else {
@@ -345,14 +421,15 @@ impl PcClient {
         }
     }
     async fn cancel_remote(&self, path: &str) {
-        let _: Result<serde_json::Value> = json(
-            self.request(Method::POST, &format!("{path}/cancel"))
-                .json(&serde_json::json!({})),
-            200,
-            &CancellationToken::new(),
-            false,
-        )
-        .await;
+        let _: Result<serde_json::Value> = self
+            .json(
+                self.request(Method::POST, &format!("{path}/cancel"))
+                    .json(&serde_json::json!({})),
+                200,
+                &CancellationToken::new(),
+                false,
+            )
+            .await;
     }
     pub async fn send(
         &self,
@@ -379,7 +456,11 @@ impl PcClient {
             progress(event);
         });
         let total = selection.sources.len();
-        let emit = |state: &str, bytes: u64, index: usize, file_name: Option<String>| {
+        let emit = |state: &str,
+                    bytes: u64,
+                    index: usize,
+                    verified_files: usize,
+                    file_name: Option<String>| {
             progress(PcProgress {
                 state: state.into(),
                 file_name,
@@ -387,9 +468,10 @@ impl PcClient {
                 size_bytes: size.to_string(),
                 index,
                 total,
+                verified_files,
             })
         };
-        emit("awaiting_acceptance", 0, 0, None);
+        emit("awaiting_acceptance", 0, 0, 0, None);
         let mut batch_path = None;
         let mut transfer_path = None;
         let result = async {
@@ -419,13 +501,14 @@ impl PcClient {
                 if serde_json::to_vec(&body).map_err(|_| invalid())?.len() > 16384 {
                     return Err(Fault::new(413, "limit_exceeded"));
                 }
-                let batch: BatchStatus = json(
-                    self.request(Method::POST, "/v1/upload-batches").json(&body),
-                    201,
-                    &cancel,
-                    true,
-                )
-                .await?;
+                let batch: BatchStatus = self
+                    .json(
+                        self.request(Method::POST, "/v1/upload-batches").json(&body),
+                        201,
+                        &cancel,
+                        true,
+                    )
+                    .await?;
                 if !valid_id(&batch.batch_id) || batch.state != BatchState::AwaitingAcceptance {
                     return Err(uncertain());
                 }
@@ -434,8 +517,9 @@ impl PcClient {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(125);
                 loop {
                     pause(&cancel).await?;
-                    let state: BatchStatus =
-                        json(self.request(Method::GET, path), 200, &cancel, false).await?;
+                    let state: BatchStatus = self
+                        .json(self.request(Method::GET, path), 200, &cancel, false)
+                        .await?;
                     if state.batch_id != batch.batch_id {
                         return Err(invalid());
                     }
@@ -452,14 +536,15 @@ impl PcClient {
             let mut sent = 0;
             for (index, source) in selection.sources.iter().enumerate() {
                 let transfer: Transfer = if let Some(path) = &batch_path {
-                    let started: Result<Transfer> = json(
-                        self.request(Method::POST, &format!("{path}/start"))
-                            .json(&serde_json::json!({"index": index})),
-                        200,
-                        &cancel,
-                        true,
-                    )
-                    .await;
+                    let started: Result<Transfer> = self
+                        .json(
+                            self.request(Method::POST, &format!("{path}/start"))
+                                .json(&serde_json::json!({"index": index})),
+                            200,
+                            &cancel,
+                            true,
+                        )
+                        .await;
                     match started {
                         Ok(transfer) => transfer,
                         Err(error) => {
@@ -470,7 +555,7 @@ impl PcClient {
                         }
                     }
                 } else {
-                    json(
+                    self.json(
                         self.request(Method::POST, "/v1/transfers")
                             .json(&CreateUpload {
                                 file_name: source.file_name.clone(),
@@ -490,7 +575,9 @@ impl PcClient {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(125);
                 while state.state == TransferState::AwaitingAcceptance {
                     pause(&cancel).await?;
-                    state = json(self.request(Method::GET, path), 200, &cancel, false).await?;
+                    state = self
+                        .json(self.request(Method::GET, path), 200, &cancel, false)
+                        .await?;
                     validate_transfer(&state, source)?;
                     if state.transfer_id != transfer_id {
                         return Err(invalid());
@@ -511,9 +598,19 @@ impl PcClient {
                     size,
                     index + 1,
                     total,
+                    index,
                 )
                 .await?;
                 sent += parse_size(&source.stamp.size_bytes).unwrap();
+                // This event is emitted even for zero-byte files. Keep the
+                // existing state names; verified_files carries confirmation.
+                emit(
+                    "awaiting_verification",
+                    sent,
+                    index + 1,
+                    index + 1,
+                    Some(source.file_name.clone()),
+                );
                 transfer_path = None;
             }
             Ok(())
@@ -537,7 +634,7 @@ impl PcClient {
                 }
             }
         } else {
-            emit("completed", size, total, None);
+            emit("completed", size, total, total, None);
         }
         result
     }
@@ -552,6 +649,7 @@ impl PcClient {
         size: u64,
         index: usize,
         total: usize,
+        verified_files: usize,
     ) -> Result<()> {
         crate::folders::no_links(&source.source)?;
         let (_, inspected) = Engine::inspect_source(&source.source)?;
@@ -574,8 +672,11 @@ impl PcClient {
         let report = progress.clone();
         let stream_fault = Arc::new(Mutex::new(None::<Fault>));
         let reading_fault = stream_fault.clone();
-        let touched = Arc::new(Mutex::new(std::time::Instant::now()));
-        let reading_touched = touched.clone();
+        let (activity, observing_activity) = tokio::sync::watch::channel(UploadActivity {
+            touched: tokio::time::Instant::now(),
+            body_finished: length == 0,
+        });
+        let emission_idle = self.deadlines.emission_idle;
         let body = stream::try_unfold(
             (file, Sha256::new(), 0u64),
             move |(mut file, mut digest, mut count)| {
@@ -583,7 +684,7 @@ impl PcClient {
                 let source = stream_source.clone();
                 let token = token.clone();
                 let report = report.clone();
-                let touched = reading_touched.clone();
+                let activity = activity.clone();
                 async move {
                     // Let the outer sender cancel the remote record before
                     // dropping this HTTP body, rather than turning cancellation
@@ -601,14 +702,13 @@ impl PcClient {
                         *hash.lock().unwrap() = Some(format!("{:x}", digest.finalize()));
                         return Ok(None);
                     }
-                    let read = tokio::select! { biased; _ = token.cancelled() => futures_util::future::pending::<usize>().await, value = tokio::time::timeout(Duration::from_secs(60), file.read(&mut buffer)) => value.map_err(|_| Fault::new(408, "timeout"))?.map_err(|e| io_fault(&e))? };
+                    let read = tokio::select! { biased; _ = token.cancelled() => futures_util::future::pending::<usize>().await, value = tokio::time::timeout(emission_idle, file.read(&mut buffer)) => value.map_err(|_| Fault::new(408, "timeout"))?.map_err(|e| io_fault(&e))? };
                     if read == 0 {
                         return Err(Fault::new(409, "source_changed"));
                     }
                     buffer.truncate(read);
                     digest.update(&buffer);
                     count += read as u64;
-                    *touched.lock().unwrap() = std::time::Instant::now();
                     if count == length {
                         check_stamp(&file, &source.stamp).await?;
                         let (_, inspected) = Engine::inspect_source(&source.source)?;
@@ -624,6 +724,11 @@ impl PcClient {
                         size_bytes: size.to_string(),
                         index,
                         total,
+                        verified_files,
+                    });
+                    activity.send_replace(UploadActivity {
+                        touched: tokio::time::Instant::now(),
+                        body_finished: count == length,
                     });
                     Ok(Some((buffer, (file, digest, count))))
                 }
@@ -639,21 +744,13 @@ impl PcClient {
             .body(reqwest::Body::wrap_stream(body))
             .send();
         tokio::pin!(request);
-        let idle = async {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if touched.lock().unwrap().elapsed() >= Duration::from_secs(60) {
-                    break;
-                }
-            }
-        };
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => { self.cancel_remote(path).await; return Err(cancelled()); },
-            _ = idle => return Err(Fault::new(408, "timeout")),
+            _ = upload_deadline(observing_activity, self.deadlines) => return Err(Fault::new(408, "timeout")),
             value = &mut request => value.map_err(|error| stream_fault.lock().unwrap().clone().unwrap_or_else(|| network(error)))?,
         };
-        let state: Transfer = tokio::select! { biased; _ = cancel.cancelled() => return Err(cancelled()), value = tokio::time::timeout(Duration::from_secs(15), response_json(response, 200)) => value.map_err(|_| Fault::new(408, "timeout"))?? };
+        let state: Transfer = tokio::select! { biased; _ = cancel.cancelled() => return Err(cancelled()), value = tokio::time::timeout(self.deadlines.control, response_json(response, 200)) => value.map_err(|_| Fault::new(408, "timeout"))?? };
         validate_transfer(&state, source)?;
         if !path.ends_with(&format!("/{}", state.transfer_id)) {
             return Err(invalid());
@@ -679,22 +776,25 @@ impl PcClient {
             size_bytes: size.to_string(),
             index,
             total,
+            verified_files,
         });
-        let complete: Result<Transfer> = json(
-            self.request(Method::POST, &format!("{path}/complete"))
-                .json(&CompleteRequest {
-                    sha256: hash.clone(),
-                }),
-            200,
-            cancel,
-            true,
-        )
-        .await;
+        let complete: Result<Transfer> = self
+            .json(
+                self.request(Method::POST, &format!("{path}/complete"))
+                    .json(&CompleteRequest {
+                        sha256: hash.clone(),
+                    }),
+                200,
+                cancel,
+                true,
+            )
+            .await;
         let confirmed = match complete {
             Ok(value) => value,
             Err(error) if error.code == "confirmation_uncertain" => {
                 // Queries are safe; never send the bytes or create/start again.
-                let state: Transfer = json(self.request(Method::GET, path), 200, cancel, false)
+                let state: Transfer = self
+                    .json(self.request(Method::GET, path), 200, cancel, false)
                     .await
                     .map_err(|_| uncertain())?;
                 state
@@ -771,6 +871,9 @@ mod tests {
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         params.self_signed(&key).unwrap().der().clone()
+    }
+    mod deadlines {
+        include!("../tests/support/pc_deadlines.rs");
     }
     #[test]
     fn exact_pin_still_requires_standard_hostname_and_validity() {
