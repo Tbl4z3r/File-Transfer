@@ -155,13 +155,13 @@
           <section id="waiting-panel" class="panel waiting-panel" aria-labelledby="waiting-title">
             <h2 id="waiting-title">Archivos en espera</h2>
             <p id="waiting-count" class="hint" aria-live="polite">0 archivos en espera</p>
-            <p class="hint">Suelta sobre un dispositivo para ofrecerle los archivos cuando esté libre, o aquí para dejarlos en espera. Enviar siempre requiere aceptación en el móvil.</p>
+            <p class="hint">Suelta sobre un dispositivo para ofrecerle los archivos cuando esté libre, o aquí para dejarlos en espera. Para un PC vinculado, elige el destino y pulsa Enviar selección. El receptor siempre debe aceptar.</p>
             <div id="waiting-files" class="waiting-files"></div>
           </section>
         </section>
         <div class="side-content">
           <section class="devices">
-            <h2>Dispositivos</h2>
+            <h2>Móviles</h2>
             <div id="device-choices" class="device-list">
               <p>Ningún dispositivo emparejado.</p>
             </div>
@@ -176,6 +176,8 @@
             </button>
             <button id="send-folder" type="button">Elegir carpeta</button>
             <button id="queue-files" type="button">Dejar en espera</button>
+            <button id="open-pc" type="button" aria-haspopup="dialog" aria-controls="pc-panel">PC en la red</button>
+            <p id="pc-home-status" class="hint" role="status" aria-live="polite"></p>
             <p id="action-hint" class="hint">
               Inicia una sesión para conectar el móvil.
             </p>
@@ -202,6 +204,46 @@
         </button>
       </footer>
     </div>
+    <dialog id="pc-panel" aria-labelledby="pc-title">
+      <div class="dialog-heading">
+        <h2 id="pc-title">PC en la red</h2>
+        <button type="button" data-close="pc-panel" aria-label="Cerrar PC en la red">Cerrar</button>
+      </div>
+      <p id="pc-availability" class="hint"></p>
+      <section class="pc-section" aria-labelledby="pc-detected-title">
+        <h3 id="pc-detected-title">Detectados</h3>
+        <p class="hint">Los nombres detectados no prueban la identidad. En el receptor, activa Recibir y abre Mostrar QR para copiar su código. Obtén el código directamente de ese PC o por un canal de confianza.</p>
+        <div id="pc-discovered" class="device-list"></div>
+      </section>
+      <form id="pc-pair-form" class="pc-section">
+        <h3>Vincular receptor</h3>
+        <p id="pc-pair-target" class="hint"></p>
+        <label for="pc-code">Código de conexión del PC receptor</label>
+        <textarea id="pc-code" rows="3" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="FT1.…" aria-describedby="pc-pair-target"></textarea>
+        <div class="transfer-actions">
+          <button id="pc-pair" class="primary" type="submit">Vincular PC</button>
+          <button id="pc-manual" type="button">Vincular manualmente</button>
+        </div>
+      </form>
+      <p id="pc-notice" class="dialog-notice hidden" role="status" aria-live="polite"></p>
+      <section class="pc-section" aria-labelledby="pc-linked-title">
+        <h3 id="pc-linked-title">PCs vinculados</h3>
+        <div id="pc-linked" class="device-list"></div>
+        <p id="pc-send-target" class="hint"></p>
+        <div class="transfer-actions">
+          <button id="pc-send-files" class="primary" type="button" disabled>Enviar archivos al PC</button>
+          <button id="pc-send-folder" type="button" disabled>Enviar carpeta al PC</button>
+        </div>
+      </section>
+      <section id="pc-transfer" class="pc-section hidden" aria-labelledby="pc-transfer-status">
+        <h3 id="pc-transfer-status" role="status" aria-live="polite"></h3>
+        <p id="pc-transfer-file" class="transfer-name"></p>
+        <div id="pc-transfer-progress" class="progress" role="progressbar" aria-label="Avance del envío al PC" aria-valuemin="0" aria-valuemax="100"><div id="pc-transfer-bar"></div></div>
+        <p id="pc-transfer-bytes" class="hint"></p>
+        <p id="pc-transfer-error" class="failed" role="status" aria-live="polite"></p>
+        <button id="pc-cancel" type="button" hidden>Cancelar envío al PC</button>
+      </section>
+    </dialog>
     <dialog id="retry-panel" aria-labelledby="retry-title">
       <div class="dialog-heading">
         <h2 id="retry-title">Reintentar envío</h2>
@@ -286,7 +328,7 @@
     </dialog>
     <dialog id="pair-panel" aria-labelledby="pair-title">
       <div class="dialog-heading">
-        <h2 id="pair-title">Conectar Android</h2>
+        <h2 id="pair-title">Conectar un dispositivo</h2>
         <button
           id="hide-pair"
           class="icon-button"
@@ -299,7 +341,7 @@
       <p class="dialog-notice hidden" role="status" aria-live="polite"></p>
       <p>
         En Android pulsa «Escanear QR» y apunta a este código. Comparte
-        estos datos solo con tu móvil, mirando ambas pantallas. Válido durante
+        estos datos solo con tu dispositivo de confianza, mirando ambas pantallas. Válido durante
         <strong id="pair-seconds">120</strong> segundos.
       </p>
       <div class="qr-area">
@@ -316,7 +358,7 @@
       <button id="copy-code" type="button">Copiar código</button>
       <textarea id="connection-code" readonly hidden rows="2"
         aria-label="Código de conexión" spellcheck="false"></textarea>
-      <p class="manual-pair-hint">En Android, pégalo en Ajustes → Conexión manual.</p>
+      <p class="manual-pair-hint">En Android, pégalo en Ajustes → Conexión manual. Para otro PC, usa Copiar código y pégalo en PC en la red. Activa Recibir en este equipo si vas a recibir archivos.</p>
       <details id="manual-pair">
         <summary>JSON para versiones anteriores</summary>
         <code id="fingerprint"></code>

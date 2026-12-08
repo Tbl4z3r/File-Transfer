@@ -707,3 +707,11 @@ textarea {
 .waiting-targets button[aria-pressed="true"], .drop-target { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .batch-directories { white-space: pre-line; max-height: 140px; overflow: auto; margin-top: 10px; }
+
+.pc-section { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.pc-section h3 { margin-bottom: 10px; }
+.pc-section .hint { margin-block: 10px; }
+#pc-code { width: 100%; margin-block: 8px; resize: vertical; font-family: inherit; overflow-wrap: anywhere; }
+#pc-panel .device-choice { text-align: left; white-space: normal; overflow-wrap: anywhere; }
+#pc-panel button[aria-pressed="true"] { border-color: var(--accent); outline: 2px solid var(--accent); outline-offset: 1px; }
+#pc-transfer-file, #pc-transfer-error, #pc-pair-target { overflow-wrap: anywhere; }

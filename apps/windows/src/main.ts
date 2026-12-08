@@ -1,6 +1,6 @@
 import { encodeConnectionCode, type Descriptor } from "./pairing-code.js";
 import { encodePairingQr } from "./pairing-qr.js";
-type Peer = { id: string; name: string; supports_inbox: boolean; supports_folders?: boolean };
+type Peer = { id: string; name: string; supports_inbox: boolean; supports_folders?: boolean; is_desktop?: boolean };
 type Transfer = {
   transfer_id: string;
   direction: "upload" | "download";
@@ -38,6 +38,13 @@ type Source = {
 type SelectedDirectory = { source: string; relative_path: string };
 type FolderSelection = { sources: Source[]; directories: SelectedDirectory[] };
 type BatchStatus = { batch_id: string; state: string };
+type PcEndpoint = { server_device_id: string; name: string; host: string; port: number };
+type PcTransfer = {
+  id: string; peer_id: string; peer_name: string; active: boolean; error: string | null;
+  state: string; file_name: string | null; bytes_transferred: string; size_bytes: string;
+  index: number; total: number;
+};
+type PcState = { discovery_available: boolean; discovered: PcEndpoint[]; linked: PcEndpoint[]; linking: boolean; transfer: PcTransfer | null };
 type Snapshot = {
   session: null | {
     session_id: string;
@@ -45,6 +52,7 @@ type Snapshot = {
     port: number;
     cert_sha256: string;
   };
+  pc?: PcState;
   receive_enabled: boolean;
   peers: Peer[];
   transfers: Transfer[];
@@ -73,6 +81,16 @@ const invoke = <T>(
   return window.__TAURI__.core.invoke<T>(command, args);
 };
 const messages: Record<string, string> = {
+  invalid_pc_code: "El código del PC no es válido. Copia un nuevo código FT1 desde Mostrar QR en el receptor.",
+  pc_mismatch: "El código no coincide con el PC elegido. Comprueba el receptor o usa Vincular manualmente.",
+  pc_self: "Este código pertenece a este mismo PC. Copia el del otro equipo.",
+  pc_not_linked: "El vínculo con el PC terminó. Pega un nuevo código del receptor.",
+  receive_disabled: "Activa Recibir en el equipo de destino antes de enviar.",
+  pairing_denied: "El receptor no autorizó el vínculo. Abre Mostrar QR allí y copia un nuevo código.",
+  already_paired: "Este dispositivo ya está vinculado. Revisa los equipos disponibles.",
+  pc_outside_network: "El PC está fuera de la red de la conexión elegida. Usa la misma red y revisa la conexión de esta sesión.",
+  pc_link_changed: "Este PC cambió de dirección o puerto. Olvida el vínculo y pega un nuevo código del receptor.",
+  confirmation_uncertain: "No se pudo confirmar la recepción. Comprueba la carpeta del receptor antes de volver a enviar.",
   network_unavailable:
     "No se encontró una red activa. Conecta el PC a Wi-Fi o Ethernet y vuelve a iniciar. También puedes elegir otra conexión e introducir su IPv4.",
   invalid_request:
@@ -141,6 +159,7 @@ let shownSendBatch: SendBatch | null = null;
 let shownUploadBatch: TransferBatch | null = null;
 let shownDownloadBatch: TransferBatch | null = null;
 const peerNames = new Map<string, string>();
+const desktopPeerIds = new Set<string>();
 let listSessionId: string | null = null;
 let batchListKey = "";
 let batchRows: { row: HTMLElement; name: HTMLElement; detail: HTMLElement }[] =
@@ -234,7 +253,7 @@ function advanceBatch(snapshot: Snapshot): void {
   if (!current) return;
   if (
     snapshot.session?.session_id !== current.sessionId ||
-    !snapshot.peers.some((peer) => peer.id === current.peerId)
+    !androidPeers(snapshot).some((peer) => peer.id === current.peerId)
   ) {
     discardBatch(
       "El lote se ha detenido porque la sesión o el dispositivo ya no están disponibles.",
@@ -281,7 +300,207 @@ function advanceBatch(snapshot: Snapshot): void {
   )
     void sendNext(current);
 }
-type QueueTarget = { sessionId: string; peerId: string; peerName: string };
+function androidPeers(snapshot: Snapshot | null = latest): Peer[] {
+  return snapshot?.peers.filter((peer) => !peer.is_desktop) ?? [];
+}
+let pcExpected: PcEndpoint | null = null;
+let pcSelectedPeer = "";
+let pcGeneration = 0;
+let pcListSignature = "";
+type PcReservation = { sessionId: string; peerId: string; operationId?: string; cancelRequested: boolean };
+let pcReservation: PcReservation | null = null;
+let pcCancellation = "";
+function resetPcSession(): void {
+  pcGeneration++;
+  pcExpected = null;
+  pcSelectedPeer = "";
+  pcReservation = null;
+  $<HTMLTextAreaElement>("pc-code").value = "";
+}
+function pcSending(): boolean {
+  return Boolean(pcReservation || latest?.pc?.transfer?.active);
+}
+function pcCanSend(sessionId: string, peerId: string): boolean {
+  return Boolean(sessionId && latest?.session?.session_id === sessionId &&
+    latest.pc?.linked.some((peer) => peer.server_device_id === peerId) &&
+    !latest.pc.linking && !pcSending() && !batch && !offering &&
+    !incomingReserved() && !outgoingReserved() &&
+    !latest.transfers.some((transfer) => !terminal(transfer.state)));
+}
+function pcError(error: unknown): string {
+  const code = String(error);
+  if (/uncertain/.test(code)) return messages.confirmation_uncertain;
+  return messages[code] ?? "No se pudo completar el envío al PC. Comprueba su carpeta antes de volver a enviar: la recepción podría haberse completado.";
+}
+async function cancelPcOperation(reservation: PcReservation): Promise<void> {
+  if (!reservation.operationId) return;
+  const operationId = reservation.operationId;
+  const key = `${reservation.sessionId}/${operationId}`;
+  if (pcCancellation === key) return;
+  pcCancellation = key;
+  updateControls();
+  try {
+    await invoke("cancel_pc_send", { operationId, sessionId: reservation.sessionId });
+    if (latest?.session?.session_id === reservation.sessionId)
+      notice("Cancelación solicitada. Comprueba el estado final y la carpeta del receptor antes de repetir el envío.");
+  } catch (error) {
+    reservation.cancelRequested = false;
+    if (latest?.session?.session_id === reservation.sessionId) notice(pcError(error), true);
+  } finally {
+    if (pcCancellation === key) pcCancellation = "";
+    updateControls();
+    void refresh().catch(() => {});
+  }
+}
+async function sendPcSelection(selection: FolderSelection, peerId: string, sessionId: string): Promise<void> {
+  if (!pcCanSend(sessionId, peerId)) throw "busy";
+  const reservation: PcReservation = { sessionId, peerId, cancelRequested: false };
+  const generation = pcGeneration;
+  pcReservation = reservation;
+  updateControls();
+  try {
+    const operationId = await invoke<string>("send_pc", { peerId, sessionId, selection });
+    reservation.operationId = operationId;
+    offerRevision++;
+    if (reservation.cancelRequested || generation !== pcGeneration || latest?.session?.session_id !== sessionId) {
+      reservation.cancelRequested = true;
+      await cancelPcOperation(reservation);
+      return;
+    }
+    notice("Envío preparado. El receptor debe aceptar los archivos en su PC.");
+  } catch (error) {
+    if (pcReservation === reservation) pcReservation = null;
+    throw error;
+  } finally {
+    updateControls();
+  }
+}
+async function pickPcSelection(folder: boolean): Promise<void> {
+  const sessionId = latest?.session?.session_id ?? "";
+  const peerId = pcSelectedPeer;
+  const generation = pcGeneration;
+  if (!pcCanSend(sessionId, peerId)) return;
+  await action(async () => {
+    const picked = folder
+      ? await invoke<FolderSelection | null>("choose_source_folder")
+      : await invoke<Source[] | null>("choose_sources").then((sources) => sources ? { sources, directories: [] } : null);
+    if (!picked || (!picked.sources.length && !picked.directories.length)) return;
+    if (generation !== pcGeneration || !pcCanSend(sessionId, peerId)) {
+      enqueueSources(picked.sources, null, false, picked.directories);
+      notice("La sesión o el PC de destino cambió mientras elegías. Los archivos siguen en espera; elige de nuevo el destino.");
+      return;
+    }
+    try {
+      await sendPcSelection(picked, peerId, sessionId);
+    } catch (error) {
+      const entry = enqueueSources(picked.sources, { sessionId, peerId, peerName: latest?.pc?.linked.find((peer) => peer.server_device_id === peerId)?.name ?? "PC", kind: "pc" }, false, picked.directories);
+      if (!knownOfferRejections.has(String(error))) entry.status = "review";
+      saveWaiting();
+      notice(pcError(error), true);
+    }
+  });
+}
+function renderPc(): void {
+  const sessionId = latest?.session?.session_id ?? "";
+  const pc = latest?.pc;
+  if (pcReservation?.operationId && pc?.transfer?.id === pcReservation.operationId) pcReservation = null;
+  if (!pc?.linked.some((peer) => peer.server_device_id === pcSelectedPeer)) pcSelectedPeer = "";
+  $("pc-availability").textContent = !sessionId
+    ? "Inicia una sesión para buscar o vincular otro PC."
+    : !pc?.discovery_available
+      ? "La búsqueda en red no está disponible. Puedes vincular el PC pegando su código."
+      : "Busca equipos de esta red. Si no aparecen, usa su código de conexión.";
+  $("pc-pair-target").textContent = pcExpected
+    ? `Código para ${pcExpected.name} · ${pcExpected.host}:${pcExpected.port}. Se comprobará que coincide con este equipo.`
+    : "Vínculo manual: pega el código del PC receptor.";
+  $<HTMLTextAreaElement>("pc-code").disabled = !sessionId || busy || Boolean(pc?.linking);
+  $<HTMLButtonElement>("pc-pair").disabled = !sessionId || busy || Boolean(pc?.linking);
+  $<HTMLButtonElement>("pc-manual").disabled = busy || Boolean(pc?.linking);
+  const signature = JSON.stringify([sessionId, pc?.discovered, pc?.linked, pcExpected, pcSelectedPeer, busy, pc?.linking, pcSending()]);
+  if (signature !== pcListSignature) {
+    pcListSignature = signature;
+    const discovered = $("pc-discovered");
+    discovered.replaceChildren();
+    for (const peer of pc?.discovered ?? []) {
+      const choose = node("button", "device-choice", `${peer.name} · ${peer.host}:${peer.port}`);
+      choose.type = "button";
+      choose.dataset.pcDiscovered = peer.server_device_id;
+      choose.disabled = !sessionId || busy || Boolean(pc?.linking);
+      choose.setAttribute("aria-pressed", String(pcExpected?.server_device_id === peer.server_device_id));
+      choose.onclick = () => {
+        if (latest?.session?.session_id !== sessionId) return;
+        pcExpected = { ...peer };
+        $<HTMLTextAreaElement>("pc-code").value = "";
+        renderPc();
+        $("pc-code").focus();
+      };
+      discovered.append(choose);
+    }
+    if (!discovered.children.length) discovered.append(node("p", "hint", "No hay PCs detectados. Activa Recibir en el destino o vincúlalo manualmente."));
+    const linked = $("pc-linked");
+    linked.replaceChildren();
+    for (const peer of pc?.linked ?? []) {
+      const row = node("div", "peer-row");
+      const choose = node("button", "device-choice grow", `${peer.name} · PC vinculado · ${peer.host}:${peer.port}`);
+      choose.type = "button";
+      choose.dataset.pcLinked = peer.server_device_id;
+      choose.disabled = busy || pcSending();
+      choose.setAttribute("aria-pressed", String(pcSelectedPeer === peer.server_device_id));
+      choose.onclick = () => {
+        if (latest?.session?.session_id !== sessionId) return;
+        pcSelectedPeer = peer.server_device_id;
+        renderPc();
+      };
+      const forget = node("button", "", "Olvidar");
+      forget.type = "button";
+      forget.dataset.pcForget = peer.server_device_id;
+      forget.disabled = busy;
+      forget.setAttribute("aria-label", `Olvidar vínculo con ${peer.name}`);
+      forget.onclick = () => { void action(async () => {
+        if (latest?.session?.session_id !== sessionId) return;
+        await invoke("disconnect_pc", { peerId: peer.server_device_id, sessionId });
+        offerRevision++;
+        if (pcSelectedPeer === peer.server_device_id) pcSelectedPeer = "";
+        notice("Vínculo olvidado. Sus envíos activos se han cancelado.");
+      }); };
+      row.append(choose, forget);
+      linked.append(row);
+    }
+    if (!linked.children.length) linked.append(node("p", "hint", "Todavía no has vinculado un PC en esta sesión."));
+  }
+  const ready = !busy && pcCanSend(sessionId, pcSelectedPeer);
+  $<HTMLButtonElement>("pc-send-files").disabled = !ready;
+  $<HTMLButtonElement>("pc-send-folder").disabled = !ready;
+  $("pc-send-target").textContent = pcSelectedPeer
+    ? `Destino elegido: ${pc?.linked.find((peer) => peer.server_device_id === pcSelectedPeer)?.name ?? "PC"}.`
+    : "Elige un PC vinculado antes de enviar. También puedes elegirlo como destino de los archivos en espera.";
+  const transfer = pc?.transfer;
+  $("pc-transfer").classList.toggle("hidden", !transfer && !pcReservation);
+  const labels: Record<string, string> = { preparing: "Preparando envío", awaiting_acceptance: "Esperando aceptación en el PC", ready: "Preparado", streaming: "Enviando", awaiting_verification: "Verificando integridad", completed: "Enviado y verificado", cancelled: "Envío cancelado", failed: "Envío interrumpido" };
+  $("pc-transfer-status").textContent = transfer
+    ? `${transfer.peer_name} · ${labels[transfer.state] ?? "Envío en curso"}${transfer.total ? ` · Archivo ${Math.min(Math.max(1, transfer.index), transfer.total)} de ${transfer.total}` : ""}`
+    : "Preparando envío al PC…";
+  $("pc-transfer-file").textContent = transfer?.file_name ?? "";
+  const done = BigInt(transfer?.bytes_transferred ?? "0"), size = BigInt(transfer?.size_bytes ?? "0");
+  const percent = size ? Math.min(100, Number(done * 10000n / size) / 100) : transfer?.state === "completed" ? 100 : 0;
+  $("pc-transfer-bar").style.width = `${percent}%`;
+  $("pc-transfer-progress").setAttribute("aria-valuenow", String(percent));
+  $("pc-transfer-progress").setAttribute("aria-valuetext", `${formatBytes(done)} de ${formatBytes(size)}`);
+  $("pc-transfer-bytes").textContent = `${formatBytes(done)} de ${formatBytes(size)}`;
+  $("pc-transfer-error").textContent = transfer?.error ? `${pcError(transfer.error)}${transfer.error === "confirmation_uncertain" ? "" : " Comprueba la carpeta del receptor antes de volver a enviar."} No se repetirá automáticamente.` :
+    transfer && ["failed", "cancelled"].includes(transfer.state)
+      ? "Comprueba la carpeta del receptor antes de volver a enviar. No se repetirá el envío automáticamente." : "";
+  const cancel = $<HTMLButtonElement>("pc-cancel");
+  cancel.hidden = !pcSending();
+  cancel.disabled = Boolean(pcCancellation || pcReservation?.cancelRequested);
+  cancel.textContent = pcReservation?.cancelRequested || pcCancellation ? "Cancelando…" : "Cancelar envío al PC";
+  $("pc-home-status").textContent = transfer?.active
+    ? `${transfer.peer_name}: ${labels[transfer.state] ?? "Envío en curso"}`
+    : transfer?.error ? "Envío al PC sin confirmar. Revisa el resultado."
+      : `${pc?.linked.length ?? 0} PCs vinculados en esta sesión`;
+}
+
+type QueueTarget = { sessionId: string; peerId: string; peerName: string; kind?: "pc" };
 type QueuedSelection = {
   id: string;
   sources: Source[];
@@ -339,8 +558,8 @@ function removeWaiting(selection: QueuedSelection): void {
 }
 function renderWaiting(): void {
   const sessionId = latest?.session?.session_id ?? "";
-  const signature = JSON.stringify([waiting, latest?.peers, sessionId, busy, offering,
-    canOffer(sessionId, latest?.peers[0]?.id ?? "")]);
+  const signature = JSON.stringify([waiting, latest?.peers, latest?.pc?.linked, pcSending(), latest?.pc?.linking, sessionId, busy, offering,
+    canOffer(sessionId, androidPeers()[0]?.id ?? "")]);
   if (signature === waitingSignature) return;
   waitingSignature = signature;
   const list = $("waiting-files");
@@ -371,17 +590,19 @@ function renderWaiting(): void {
     }
     for (const directory of directories) files.append(node("li", "batch-file", `Carpeta: ${directory.relative_path}`));
     card.append(files);
-    const targetValid = entry.target?.sessionId === sessionId &&
-      latest?.peers.some((peer) => peer.id === entry.target?.peerId);
+    const targetIsPc = entry.target?.kind === "pc";
+    const targetValid = entry.target?.sessionId === sessionId && (targetIsPc
+      ? latest?.pc?.linked.some((peer) => peer.server_device_id === entry.target?.peerId)
+      : androidPeers().some((peer) => peer.id === entry.target?.peerId));
     card.append(node("p", "hint", targetValid
-      ? `Destino: ${entry.target!.peerName}${entry.autoOffer ? " · Se ofrecerá cuando termine la transferencia actual en esta sesión." : ""}`
+      ? `Destino: ${entry.target!.peerName}${targetIsPc ? " · PC" : ""}${entry.autoOffer ? " · Se ofrecerá cuando termine la transferencia actual en esta sesión." : ""}`
       : "Elige un dispositivo conectado para este envío."));
     const choices = node("div", "waiting-targets");
-    for (const peer of latest?.session ? latest.peers : []) {
+    for (const peer of latest?.session ? androidPeers() : []) {
       const choose = node("button", "", `${peer.name} · ${peer.id.slice(0, 8)}`);
       choose.type = "button";
       choose.disabled = busy || entry.status === "offering" || (directories.length > 0 && !peer.supports_folders);
-      choose.setAttribute("aria-pressed", String(targetValid && entry.target?.peerId === peer.id));
+      choose.setAttribute("aria-pressed", String(targetValid && !targetIsPc && entry.target?.peerId === peer.id));
       choose.onclick = () => {
         entry.target = { sessionId, peerId: peer.id, peerName: peer.name };
         entry.autoOffer = false;
@@ -390,13 +611,26 @@ function renderWaiting(): void {
       };
       choices.append(choose);
     }
+    for (const peer of latest?.session ? latest.pc?.linked ?? [] : []) {
+      const choose = node("button", "", `${peer.name} · PC · ${peer.server_device_id.slice(0, 8)}`);
+      choose.type = "button";
+      choose.dataset.queuePc = peer.server_device_id;
+      choose.disabled = busy || entry.status === "offering";
+      choose.setAttribute("aria-pressed", String(targetValid && targetIsPc && entry.target?.peerId === peer.server_device_id));
+      choose.onclick = () => {
+        entry.target = { sessionId, peerId: peer.server_device_id, peerName: peer.name, kind: "pc" };
+        entry.autoOffer = false;
+        saveWaiting(); renderWaiting();
+      };
+      choices.append(choose);
+    }
     card.append(choices);
-    if (directories.length && latest?.peers.length && !latest.peers.some((peer) => peer.supports_folders))
+    if (directories.length && androidPeers().length && !androidPeers().some((peer) => peer.supports_folders))
       card.append(node("p", "hint", "Los móviles conectados no admiten carpetas. Actualiza la aplicación del móvil para enviar esta selección."));
-    if (directories.length && targetValid && !latest?.peers.find((peer) => peer.id === entry.target?.peerId)?.supports_folders)
+    if (directories.length && targetValid && !targetIsPc && !androidPeers().find((peer) => peer.id === entry.target?.peerId)?.supports_folders)
       card.append(node("p", "hint", "Este móvil no admite carpetas. Actualiza su aplicación o elige otro dispositivo."));
     if (entry.status === "review") {
-      card.append(node("p", "hint", "La aplicación se cerró mientras se ofrecía esta selección. Puede que el móvil ya la tenga. Comprueba su carpeta antes de volver a ofrecerla."));
+      card.append(node("p", "hint", "No se pudo confirmar el envío de esta selección. Puede que el destino ya la tenga. Comprueba su carpeta antes de volver a ofrecerla."));
       const review = node("button", "", "He comprobado el destino; preparar otro envío");
       review.type = "button";
       review.disabled = busy;
@@ -408,8 +642,8 @@ function renderWaiting(): void {
     send.type = "button";
     send.dataset.queueAction = "send";
     send.disabled = busy || entry.status !== "pending" || !targetValid ||
-      (directories.length > 0 && !latest?.peers.find((peer) => peer.id === entry.target?.peerId)?.supports_folders) ||
-      !canOffer(sessionId, entry.target?.peerId ?? "");
+      (!targetIsPc && directories.length > 0 && !androidPeers().find((peer) => peer.id === entry.target?.peerId)?.supports_folders) ||
+      !(targetIsPc ? pcCanSend(sessionId, entry.target?.peerId ?? "") : canOffer(sessionId, entry.target?.peerId ?? ""));
     send.onclick = () => { void sendWaiting(entry); };
     const discard = node("button", "", "Eliminar selección");
     discard.type = "button";
@@ -422,24 +656,26 @@ function renderWaiting(): void {
   }
 }
 const knownOfferRejections = new Set(["busy", "session_closed", "revoked", "source_changed", "io_error",
-  "invalid_request", "invalid_name", "limit_exceeded", "invalid_state", "not_found", "desktop_required", "folders_unsupported"]);
+  "invalid_request", "invalid_name", "limit_exceeded", "invalid_state", "not_found", "desktop_required", "folders_unsupported", "pc_not_linked", "receive_disabled", "pc_outside_network", "pc_link_changed"]);
 function maybeOfferWaiting(): void {
   let changed = false;
   for (const entry of waiting) {
-    if (entry.autoOffer && (entry.target?.sessionId !== latest?.session?.session_id ||
-      !latest?.peers.some((peer) => peer.id === entry.target?.peerId))) {
+    if (entry.autoOffer && (entry.target?.kind === "pc" || entry.target?.sessionId !== latest?.session?.session_id ||
+      !androidPeers().some((peer) => peer.id === entry.target?.peerId))) {
       entry.autoOffer = false;
       changed = true;
     }
   }
   if (changed) { saveWaiting(); renderWaiting(); }
-  const next = waiting.find((entry) => entry.autoOffer && entry.target &&
+  const next = waiting.find((entry) => entry.autoOffer && entry.target?.kind !== "pc" && entry.target &&
     canOffer(entry.target.sessionId, entry.target.peerId));
   if (next && !busy) void sendWaiting(next);
 }
 async function sendWaiting(entry: QueuedSelection): Promise<void> {
   const target = entry.target;
-  if (!target || entry.status !== "pending" || busy || !canOffer(target.sessionId, target.peerId)) return;
+  const canSend = () => target?.kind === "pc" ? pcCanSend(target.sessionId, target.peerId)
+    : Boolean(target && canOffer(target.sessionId, target.peerId));
+  if (!target || entry.status !== "pending" || busy || !canSend()) return;
   entry.autoOffer = false;
   await action(async () => {
     const directories = entry.directories ?? [];
@@ -449,7 +685,7 @@ async function sendWaiting(entry: QueuedSelection): Promise<void> {
       notice("Algún archivo cambió o ya no está disponible. La selección sigue en espera: quítalo o vuelve a elegir los archivos.", true);
       return;
     }
-    if (!canOffer(target.sessionId, target.peerId)) throw "busy";
+    if (!canSend()) throw "busy";
     // Persist the boundary before an IPC can authorize work. A reload at this point
     // requires explicit review instead of silently creating a duplicate offer.
     entry.status = "offering";
@@ -459,7 +695,8 @@ async function sendWaiting(entry: QueuedSelection): Promise<void> {
       return;
     }
     try {
-      await offerSelection(available, target.peerId, target.sessionId, true, 0, directories);
+      if (target.kind === "pc") await sendPcSelection({ sources: available, directories }, target.peerId, target.sessionId);
+      else await offerSelection(available, target.peerId, target.sessionId, true, 0, directories);
       removeWaiting(entry); // Ownership now belongs to the existing transfer/retry flow.
     } catch (error) {
       entry.status = knownOfferRejections.has(String(error)) ? "pending" : "review";
@@ -481,7 +718,7 @@ function dropPeer(event: NativeDrop): string {
   const target = document.elementFromPoint(event.position.x / ratio, event.position.y / ratio)
     ?.closest<HTMLElement>("[data-drop-peer]");
   const peerId = target?.dataset.dropPeer ?? "";
-  return latest?.session && latest.peers.some((peer) => peer.id === peerId) ? peerId : "";
+  return latest?.session && androidPeers().some((peer) => peer.id === peerId) ? peerId : "";
 }
 function clearDropHighlight(): void {
   for (const choice of document.querySelectorAll("[data-drop-peer]")) choice.classList.remove("drop-target");
@@ -519,6 +756,7 @@ const panels = [
   "settings-panel",
   "pair-panel",
   "retry-panel",
+  "pc-panel",
 ];
 const rails: Record<string, string> = {
   "activity-panel": "open-activity",
@@ -624,8 +862,10 @@ function hideDescriptor(): void {
   if (panel.open) panel.close();
 }
 function peerName(id: string): string {
+  const peer = latest?.peers.find((peer) => peer.id === id);
   return (
-    latest?.peers.find((peer) => peer.id === id)?.name ??
+    (peer ? `${peer.name}${peer.is_desktop ? " · PC" : ""}` : undefined) ??
+    latest?.pc?.linked.find((peer) => peer.server_device_id === id)?.name ??
     peerNames.get(id) ?? "Dispositivo"
   );
 }
@@ -672,6 +912,7 @@ function updateControls(): void {
   $<HTMLButtonElement>("queue-files").disabled = busy;
   $<HTMLButtonElement>("send-folder").disabled = busy;
   renderWaiting();
+  renderPc();
   renderBatch();
   renderRetry();
   $("receive").setAttribute(
@@ -686,7 +927,7 @@ function updateControls(): void {
     : "La recepción está desactivada.";
   $("action-hint").textContent = !active
     ? "Inicia una sesión para conectar el móvil."
-    : !latest?.peers.length
+    : !androidPeers().length
       ? "Muestra el QR para emparejar un móvil."
       : outgoingReserved()
         ? latest?.download_batch?.state === "awaiting_acceptance"
@@ -700,7 +941,7 @@ function updateControls(): void {
               : "Recibiendo el lote autorizado. Puedes cancelar los archivos pendientes."
             : hasPending
               ? "Termina o cancela la transferencia actual para enviar otra."
-              : latest.receive_enabled
+              : latest?.receive_enabled
                 ? "Disponible para recibir. Autoriza cada archivo o lote aquí."
                 : "Elige un dispositivo para enviar o activa Recibir.";
   $("folder-label").textContent =
@@ -829,8 +1070,9 @@ async function prepareReceive(peerId: string): Promise<void> {
   await action(async () => {
     if (!latest?.session) throw "session_closed";
     if (!latest.receive_enabled) await invoke("set_receive_enabled", { enabled: true });
+    const desktop = latest.peers.find((peer) => peer.id === peerId)?.is_desktop || desktopPeerIds.has(peerId);
     if (!latest.peers.some((peer) => peer.id === peerId)) await showPairing();
-    notice("Pide al móvil que vuelva a enviar los archivos pendientes. La nueva solicitud necesita tu autorización.");
+    notice(`Pide al ${desktop ? "PC" : "móvil"} que vuelva a enviar los archivos pendientes. La nueva solicitud necesita tu autorización.`);
   });
 }
 
@@ -1057,8 +1299,8 @@ function renderPeers(): void {
   const peers = $("peers");
   choices.replaceChildren();
   peers.replaceChildren();
+  if (!androidPeers().length) choices.append(node("p", "", "Ningún móvil emparejado."));
   if (!latest.peers.length) {
-    choices.append(node("p", "", "Ningún dispositivo emparejado."));
     peers.append(
       node("p", "", "Todavía no has emparejado ningún dispositivo."),
     );
@@ -1083,12 +1325,12 @@ function renderPeers(): void {
       renderPeers();
       updateControls();
     };
-    choices.append(choice);
+    if (!peer.is_desktop) choices.append(choice);
     const row = node("div", "peer-row");
     const info = node("div", "grow");
     info.append(
       node("div", "peer-name", peer.name),
-      node("div", "peer-info", peer.id),
+      node("div", "peer-info", `${peer.is_desktop ? "PC · " : ""}${peer.id}`),
     );
     const revoke = node("button", "", "Revocar");
     revoke.type = "button";
@@ -1142,11 +1384,13 @@ async function refreshNow(): Promise<void> {
   // Only compare consecutive snapshots belonging to the same active session.
   const disappeared =
     sessionId && latest?.session?.session_id === sessionId
-      ? latest.peers.filter(
+      ? androidPeers().filter(
           (peer) => !snapshot.peers.some((next) => next.id === peer.id),
         )
       : [];
   if (sessionId !== listSessionId) {
+    resetPcSession();
+    desktopPeerIds.clear();
     retryTarget = "";
     if (batch && batch.sessionId !== sessionId) discardBatch();
     shownSendBatch = null;
@@ -1160,7 +1404,10 @@ async function refreshNow(): Promise<void> {
     listSessionId = sessionId;
   }
   latest = snapshot;
-  for (const peer of snapshot.peers) peerNames.set(peer.id, peer.name);
+  for (const peer of snapshot.peers) {
+    peerNames.set(peer.id, `${peer.name}${peer.is_desktop ? " · PC" : ""}`);
+    if (peer.is_desktop) desktopPeerIds.add(peer.id);
+  }
   if (sessionId && snapshot.upload_batch) {
     if (
       !terminal(snapshot.upload_batch.state) ||
@@ -1194,8 +1441,8 @@ async function refreshNow(): Promise<void> {
     hideDescriptor();
     selectedDestination = null;
   }
-  if (!latest.peers.some((peer) => peer.id === selectedPeer))
-    selectedPeer = latest.peers[0]?.id ?? "";
+  if (!androidPeers().some((peer) => peer.id === selectedPeer))
+    selectedPeer = androidPeers()[0]?.id ?? "";
   renderPeers();
   updateSpeeds(latest.transfers);
   const ordered = [...latest.transfers].reverse();
@@ -1249,6 +1496,53 @@ async function refreshNow(): Promise<void> {
   updateControls();
   maybeOfferWaiting();
 }
+$("open-pc").onclick = () => { showPanel("pc-panel"); renderPc(); };
+$("pc-manual").onclick = () => {
+  pcExpected = null;
+  $<HTMLTextAreaElement>("pc-code").value = "";
+  renderPc();
+  $("pc-code").focus();
+};
+$("pc-pair-form").onsubmit = (event) => {
+  event.preventDefault();
+  const sessionId = latest?.session?.session_id;
+  const code = $<HTMLTextAreaElement>("pc-code").value.trim();
+  if (!sessionId || !code || busy || latest?.pc?.linking) return;
+  const generation = pcGeneration;
+  const expected = pcExpected ? { server_device_id: pcExpected.server_device_id, host: pcExpected.host, port: pcExpected.port } : undefined;
+  // Connection codes are credentials: never persist them, and clear even on failure.
+  $<HTMLTextAreaElement>("pc-code").value = "";
+  void action(async () => {
+    try {
+      const peer = await invoke<PcEndpoint>("pair_pc", { code, sessionId, ...(expected ? { expected } : {}) });
+      offerRevision++;
+      if (generation !== pcGeneration || latest?.session?.session_id !== sessionId) return;
+      pcSelectedPeer = peer.server_device_id;
+      pcExpected = null;
+      notice(`PC vinculado: ${peer.name}. Elige archivos para enviarlos; el receptor deberá aceptarlos.`);
+    } catch (error) {
+      if (generation === pcGeneration) notice(pcError(error), true);
+    }
+  });
+};
+$("pc-send-files").onclick = () => { void pickPcSelection(false); };
+$("pc-send-folder").onclick = () => { void pickPcSelection(true); };
+$("pc-cancel").onclick = () => {
+  if (pcReservation) {
+    pcReservation.cancelRequested = true;
+    void cancelPcOperation(pcReservation);
+  } else {
+    const transfer = latest?.pc?.transfer;
+    const sessionId = latest?.session?.session_id;
+    if (!transfer?.active || !sessionId) return;
+    void cancelPcOperation({ sessionId, peerId: transfer.peer_id, operationId: transfer.id, cancelRequested: true });
+  }
+  updateControls();
+};
+$<HTMLDialogElement>("pc-panel").addEventListener("close", () => {
+  $<HTMLTextAreaElement>("pc-code").value = "";
+});
+
 $("session-form").onsubmit = (event) => {
   event.preventDefault();
   void action(async () => {
@@ -1293,8 +1587,8 @@ $("choose-folder").onclick = () => {
 function canOffer(sessionId: string, peerId: string): boolean {
   return Boolean(
     sessionId && latest?.session?.session_id === sessionId &&
-    latest.peers.some((peer) => peer.id === peerId) &&
-    !batch && !offering && !incomingReserved() && !outgoingReserved() &&
+    androidPeers().some((peer) => peer.id === peerId) &&
+    !pcSending() && !batch && !offering && !incomingReserved() && !outgoingReserved() &&
     !latest.transfers.some((t) => !terminal(t.state)),
   );
 }
@@ -1325,14 +1619,14 @@ async function offerSelection(
     ...(directories.length && !sources.length ? { emptyFolderResult: "pending" as const } : {}),
   };
   if (directories.length) {
-    if (!latest?.peers.find((peer) => peer.id === peerId)?.supports_folders) throw "folders_unsupported";
+    if (!androidPeers().find((peer) => peer.id === peerId)?.supports_folders) throw "folders_unsupported";
     const manifest = await invoke<BatchStatus>("offer_folder_selection", { peerId, sessionId, selection: { sources, directories } });
     attempt.manifestId = manifest.batch_id;
     offerRevision++;
     shownSendBatch = null;
     shownUploadBatch = null;
     notice("Oferta de carpetas enviada. Esperando aceptación en el móvil.");
-  } else if (sources.length > 1 && latest?.peers.find((peer) => peer.id === peerId)?.supports_inbox) {
+  } else if (sources.length > 1 && androidPeers().find((peer) => peer.id === peerId)?.supports_inbox) {
     const manifest = await invoke<BatchStatus>("offer_download_batch", {
       peerId,
       sources: sources.map((source) => source.source),
@@ -1410,7 +1704,7 @@ function renderRetry(): void {
   retry.disabled = busy || offering || Boolean(batch);
   const choices = $("retry-devices");
   if ($<HTMLDialogElement>("retry-panel").open) {
-    const peers = latest?.peers ?? [];
+    const peers = androidPeers();
     const signature = JSON.stringify([peers, retryTarget, busy]);
     if (choices.dataset.signature !== signature) {
       choices.dataset.signature = signature;
@@ -1568,7 +1862,7 @@ function copyPairingValue(id: string): void {
     try {
       await navigator.clipboard.writeText(field.value);
       if (generation === pairingGeneration)
-        notice("Datos copiados. Pégalos solo en tu Android.");
+        notice("Datos copiados. Pégalos solo en tu Android o PC de confianza.");
     } catch {
       if (generation !== pairingGeneration) return;
       if (performance.now() >= descriptorUntil) {
@@ -1609,7 +1903,7 @@ const nativeWindow = window.__TAURI__?.webviewWindow?.getCurrentWebviewWindow();
 if (nativeWindow) void nativeWindow.onDragDropEvent(({ payload }) => nativeDrop(payload))
   .then((unlisten) => { stopDropListener = unlisten; })
   .catch(() => notice("No se pudo activar arrastrar y soltar. Usa Elegir archivos o Dejar en espera.", true));
-window.addEventListener("pagehide", () => { hideDescriptor(); stopDropListener?.(); });
+window.addEventListener("pagehide", () => { hideDescriptor(); $<HTMLTextAreaElement>("pc-code").value = ""; stopDropListener?.(); });
 setInterval(() => {
   if (descriptorUntil) {
     const left = Math.ceil((descriptorUntil - performance.now()) / 1000);
